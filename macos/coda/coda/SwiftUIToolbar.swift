@@ -65,6 +65,12 @@ struct SwiftUIToolbar: View {
                 insertCommands
             case .layout:
                 layoutCommands
+            case .references:
+                layoutCommands
+            case .review:
+                layoutCommands
+            case .view:
+                layoutCommands
             }
             Spacer()
             sidebarButton

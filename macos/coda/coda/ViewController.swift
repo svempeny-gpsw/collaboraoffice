@@ -213,7 +213,10 @@ class ViewController: NSViewController, WKScriptMessageHandlerWithReply, WKNavig
               style.textContent = [
                 '#toolbar-up, #toolbar-down, .notebookbar, .notebookbar-tabs-container,',
                 '#main-menu, #document-header, #menubar, .main-nav, #toolbar-wrapper',
-                '{ display: none !important; }'
+                '{ display: none !important; }',
+                '#sidebar-dock-wrapper, #navigator-dock-wrapper, #quickfind-dock-wrapper,',
+                '#sidebar-panel, #navigator-panel, #quickfind-panel',
+                '{ display: none !important; width: 0 !important; min-width: 0 !important; }'
               ].join(' ');
               document.documentElement.appendChild(style);
             })();
@@ -221,6 +224,38 @@ class ViewController: NSViewController, WKScriptMessageHandlerWithReply, WKNavig
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true)
         contentController.addUserScript(chromeHideScript)
+
+        // Batch engine→JS delivery: one evaluateJavaScript pumps many FakeWebSocket frames.
+        let pumpScript = WKUserScript(
+            source: """
+            window.__codaPump = function(msgs) {
+              if (!msgs || !msgs.length) return;
+              var ws = window.TheFakeWebSocket;
+              if (!ws || typeof ws.onmessage !== 'function') {
+                window.__codaPumpQueue = (window.__codaPumpQueue || []).concat(msgs);
+                return;
+              }
+              for (var i = 0; i < msgs.length; i++) {
+                var m = msgs[i];
+                var data = m.bin ? window.atob(m.b) : window.b64d(m.b);
+                ws.onmessage({data: data});
+              }
+            };
+            // Drain anything queued before FakeWebSocket existed.
+            (function drain() {
+              var q = window.__codaPumpQueue;
+              if (!q || !q.length) return;
+              if (!window.TheFakeWebSocket || typeof window.TheFakeWebSocket.onmessage !== 'function') {
+                setTimeout(drain, 50);
+                return;
+              }
+              window.__codaPumpQueue = [];
+              window.__codaPump(q);
+            })();
+            """,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true)
+        contentController.addUserScript(pumpScript)
 
         let config = WKWebViewConfiguration()
         config.preferences.isElementFullscreenEnabled = true

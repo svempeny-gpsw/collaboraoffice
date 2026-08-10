@@ -36,6 +36,12 @@ final class DocumentCommandBridge {
 
     /// Send a UNO command to the document engine.
     func sendUno(_ command: String) {
+        // StyleApply helper: "style:Heading 1" → proper JSON payload.
+        if command.hasPrefix("style:") {
+            applyParagraphStyle(String(command.dropFirst("style:".count)))
+            return
+        }
+
         let uno = Self.normalizeUno(command)
 
         // Native-owned actions: do not forward to the engine as raw UNO.
@@ -73,6 +79,17 @@ final class DocumentCommandBridge {
         }
     }
 
+    /// Apply a paragraph style via `.uno:StyleApply` JSON args.
+    func applyParagraphStyle(_ styleName: String, family: String = "ParagraphStyles") {
+        let escapedStyle = styleName.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let escapedFamily = family.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let json = "{\"Style\":{\"type\":\"string\",\"value\":\"\(escapedStyle)\"}," +
+            "\"FamilyName\":{\"type\":\"string\",\"value\":\"\(escapedFamily)\"}}"
+        sendRawClientMessage("uno .uno:StyleApply " + json)
+    }
+
     /// Forward an arbitrary client protocol message (tile, load, clientzoom, …).
     func sendRawClientMessage(_ msg: String) {
         guard let document else {
@@ -105,8 +122,10 @@ final class DocumentCommandBridge {
         }
     }
 
-    /// Hide COOL notebookbar / menubar / status bar so the WebView is canvas-first.
+    /// Hide COOL notebookbar / menubar / status bar / HTML sidebar so the WebView is canvas-first.
     func hideCoolChrome() {
+        // Prefer engine hide so layout recalculates; CSS is the hard guarantee.
+        sendRawClientMessage("uno .uno:SidebarHide")
         let script = """
         (function() {
           try {
@@ -115,11 +134,10 @@ final class DocumentCommandBridge {
               if (typeof ui.removeNotebookbarUI === 'function') ui.removeNotebookbarUI();
               if (typeof ui.hideMenubar === 'function') ui.hideMenubar();
               if (typeof ui.hideStatusBar === 'function') ui.hideStatusBar(true);
-              if (ui.sidebar && typeof ui.sidebar.collapseSidebar === 'function') {
-                ui.sidebar.collapseSidebar();
-              } else if (window.app.map.sidebar && typeof window.app.map.sidebar.collapseSidebar === 'function') {
-                window.app.map.sidebar.collapseSidebar();
-              }
+            }
+            var map = window.app && window.app.map;
+            if (map && map.sidebar && typeof map.sidebar.closeSidebar === 'function') {
+              map.sidebar.closeSidebar();
             }
             var hide = function(sel) {
               document.querySelectorAll(sel).forEach(function(el) {
@@ -132,16 +150,28 @@ final class DocumentCommandBridge {
             hide('.notebookbar');
             hide('#main-menu');
             hide('#document-header');
+            hide('#sidebar-dock-wrapper');
+            hide('#navigator-dock-wrapper');
+            hide('#quickfind-dock-wrapper');
             var style = document.getElementById('coda-native-shell-css');
             if (!style) {
               style = document.createElement('style');
               style.id = 'coda-native-shell-css';
               style.textContent = [
                 '#toolbar-up, #toolbar-down, .notebookbar, .notebookbar-tabs-container,',
-                '#main-menu, #document-header, #menubar, .main-nav { display: none !important; }',
-                '#toolbar-wrapper { display: none !important; }'
+                '#main-menu, #document-header, #menubar, .main-nav, #toolbar-wrapper',
+                '{ display: none !important; }',
+                '#sidebar-dock-wrapper, #navigator-dock-wrapper, #quickfind-dock-wrapper,',
+                '#sidebar-panel, #navigator-panel, #quickfind-panel',
+                '{ display: none !important; width: 0 !important; min-width: 0 !important; }'
               ].join(' ');
               document.documentElement.appendChild(style);
+            }
+            // Force document container to reclaim width after dock hide.
+            var doc = document.getElementById('document-container');
+            if (doc) { doc.style.marginRight = '0'; doc.style.width = '100%'; }
+            if (window.app && window.app.map && typeof window.app.map.invalidateSize === 'function') {
+              window.app.map.invalidateSize();
             }
           } catch (e) {
             console.warn('coda hideCoolChrome:', e);
@@ -151,27 +181,24 @@ final class DocumentCommandBridge {
         evaluateJavaScript(script)
     }
 
-    /// Toggle the COOL sidebar from native chrome.
+    /// Toggle the native Style sidebar (COOL HTML sidebar stays suppressed).
     func toggleSidebar() {
-        let script = """
-        (function() {
-          try {
-            var map = window.app && window.app.map;
-            if (!map) return;
-            if (map.sidebar && typeof map.sidebar.isVisible === 'function' && map.sidebar.isVisible()) {
-              if (typeof map.uiManager.hideSidebar === 'function') map.uiManager.hideSidebar();
-              else if (typeof map.sidebar.collapseSidebar === 'function') map.sidebar.collapseSidebar();
-            } else if (map.uiManager && typeof map.uiManager.showSidebar === 'function') {
-              map.uiManager.showSidebar();
-            } else if (map.sidebar && typeof map.sidebar.showSidebar === 'function') {
-              map.sidebar.showSidebar();
-            }
-          } catch (e) {
-            console.warn('coda toggleSidebar:', e);
+        stateManager?.toggleSidebarVisible()
+        // Keep the HTML dock suppressed whenever we toggle.
+        sendRawClientMessage("uno .uno:SidebarHide")
+        evaluateJavaScript("""
+        (function(){
+          var w = document.getElementById('sidebar-dock-wrapper');
+          if (w) { w.classList.remove('visible','coreBased'); w.style.display='none'; }
+          if (window.app && window.app.map && window.app.map.sidebar &&
+              typeof window.app.map.sidebar.closeSidebar === 'function') {
+            window.app.map.sidebar.closeSidebar();
+          }
+          if (window.app && window.app.map && typeof window.app.map.invalidateSize === 'function') {
+            window.app.map.invalidateSize();
           }
         })();
-        """
-        evaluateJavaScript(script)
+        """)
     }
 
     /// Best-effort zoom level from the map (fraction → percent).

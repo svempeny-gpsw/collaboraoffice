@@ -41,9 +41,29 @@ class Document: NSDocument {
     /// The webview that contains the document.
     var webView: WKWebView!
 
-    /// Pending FakeWebSocket.onmessage JS snippets coalesced onto the next main-runloop turn.
-    private var pendingJSMessages: [String] = []
+    /// One engine→JS payload waiting to be pumped into FakeWebSocket.
+    private struct PendingEngineMessage {
+        let base64: String
+        let binary: Bool
+        /// First protocol token (`status:`, `tile:`, …) for coalescing; empty for binary.
+        let coalesceKey: String?
+        let flushImmediately: Bool
+    }
+
+    /// Pending FakeWebSocket payloads coalesced onto the next main-runloop turn.
+    private var pendingEngineMessages: [PendingEngineMessage] = []
     private var jsFlushScheduled = false
+
+    /// Prefixes that are safe to collapse to the latest in the pending queue.
+    /// Never includes selection / cursor / tile invalidation traffic.
+    private static let coalescablePrefixes: [String] = [
+        "status:",
+        "viewinfo:",
+        "rulerupdate:",
+        "progress:",
+        "pong ",
+        "ping ",
+    ]
 
     /// The URL of the temporary directory where the document's working files are stored.
     private var tempDirectoryURL: URL?
@@ -627,61 +647,112 @@ class Document: NSDocument {
             handleUnoCommandResult(buffer: buffer, length: length)
         }
 
-        let pretext = binaryMessage
-            ? "window.TheFakeWebSocket.onmessage({'data': window.atob('"
-            : "window.TheFakeWebSocket.onmessage({'data': window.b64d('"
-        let posttext = "')});"
-
-        // Convert the buffer to Data
         let payloadData = Data(bytes: buffer, count: length)
         let encodedPayload = payloadData.base64EncodedString(options: [])
+        let coalesceKey = binaryMessage ? nil : Self.coalesceKey(for: buffer, length: length)
+        // Tiles and selection/cursor traffic flush promptly; everything else batches.
+        let flushImmediately = binaryMessage || Self.isSelectionCritical(buffer, length: length)
 
-        // Construct the full JavaScript string
-        let js = pretext + encodedPayload + posttext
-
-        // Truncate for logging
-        let truncatedJS = js.count > 100 ? (js.prefix(100) + "...") : js[...]
-        COWrapper.LOG_TRC("Evaluating JavaScript: \(truncatedJS)")
-
-        // Coalesce onto the main queue: one evaluateJavaScript per runloop turn
-        // (or sooner for binary tiles / large batches) instead of N separate calls.
-        let flushImmediately = binaryMessage
         DispatchQueue.main.async {
-            self.enqueueJSMessage(js, flushImmediately: flushImmediately)
+            self.enqueueEngineMessage(PendingEngineMessage(
+                base64: encodedPayload,
+                binary: binaryMessage,
+                coalesceKey: coalesceKey,
+                flushImmediately: flushImmediately))
         }
     }
 
-    private func enqueueJSMessage(_ js: String, flushImmediately: Bool) {
-        pendingJSMessages.append(js)
-        if flushImmediately || pendingJSMessages.count >= 12 {
-            flushPendingJSMessages()
+    /// Prefix used to collapse deferrable duplicates in the pending queue.
+    private static func coalesceKey(for buffer: UnsafePointer<CChar>, length: Int) -> String? {
+        for prefix in coalescablePrefixes where messageMatches(buffer, length: length, prefix: prefix) {
+            return prefix
+        }
+        return nil
+    }
+
+    /// Selection / cursor / invalidate traffic must not sit behind a coalesced batch.
+    private static func isSelectionCritical(_ buffer: UnsafePointer<CChar>, length: Int) -> Bool {
+        let critical: [String] = [
+            "textselection:",
+            "textselectionstart:",
+            "textselectionend:",
+            "textselectioncontent:",
+            "invalidatecursor:",
+            "invalidateviewcursor:",
+            "invalidatetiles:",
+            "graphicselection:",
+            "graphicviewselection:",
+            "cellcursor:",
+            "unocommandresult:",
+        ]
+        for prefix in critical where messageMatches(buffer, length: length, prefix: prefix) {
+            return true
+        }
+        return false
+    }
+
+    private static func messageMatches(_ buffer: UnsafePointer<CChar>, length: Int,
+                                       prefix: String) -> Bool {
+        let prefixLength = prefix.utf8.count
+        return length > prefixLength && strncmp(buffer, prefix, prefixLength) == 0
+    }
+
+    private func enqueueEngineMessage(_ msg: PendingEngineMessage) {
+        if let key = msg.coalesceKey {
+            pendingEngineMessages.removeAll { $0.coalesceKey == key }
+        }
+        pendingEngineMessages.append(msg)
+
+        if msg.flushImmediately || pendingEngineMessages.count >= 12 {
+            flushPendingEngineMessages()
             return
         }
         guard !jsFlushScheduled else { return }
         jsFlushScheduled = true
         DispatchQueue.main.async { [weak self] in
-            self?.flushPendingJSMessages()
+            self?.flushPendingEngineMessages()
         }
     }
 
-    private func flushPendingJSMessages() {
+    private func flushPendingEngineMessages() {
         jsFlushScheduled = false
-        guard !pendingJSMessages.isEmpty else { return }
+        guard !pendingEngineMessages.isEmpty else { return }
         guard let webView = self.webView else {
-            pendingJSMessages.removeAll(keepingCapacity: true)
+            pendingEngineMessages.removeAll(keepingCapacity: true)
             return
         }
 
-        let batch = pendingJSMessages
-        pendingJSMessages.removeAll(keepingCapacity: true)
-        let js = batch.joined()
-        let truncatedJS = js.count > 100 ? (js.prefix(100) + "...") : js[...]
+        // Cap payload size per evaluateJavaScript call.
+        let chunkSize = 16
+        while !pendingEngineMessages.isEmpty {
+            let count = min(chunkSize, pendingEngineMessages.count)
+            let chunk = Array(pendingEngineMessages.prefix(count))
+            pendingEngineMessages.removeFirst(count)
 
-        webView.evaluateJavaScript(js) { (_, error) in
-            if let error = error as NSError? {
-                COWrapper.LOG_ERR("Error after \(truncatedJS): \(error.localizedDescription)")
-                if let jsException = error.userInfo["WKJavaScriptExceptionMessage"] as? String {
-                    COWrapper.LOG_ERR("JavaScript exception: \(jsException)")
+            let items = chunk.map { msg -> String in
+                let bin = msg.binary ? "true" : "false"
+                return "{b:'\(msg.base64)',bin:\(bin)}"
+            }.joined(separator: ",")
+
+            // Prefer the injected pump; fall back to direct FakeWebSocket delivery
+            // if the page has not installed __codaPump yet.
+            let js = """
+            (function(m){
+              if (window.__codaPump) { window.__codaPump(m); return; }
+              if (!window.TheFakeWebSocket || !window.TheFakeWebSocket.onmessage) return;
+              for (var i = 0; i < m.length; i++) {
+                var d = m[i].bin ? window.atob(m[i].b) : window.b64d(m[i].b);
+                window.TheFakeWebSocket.onmessage({data: d});
+              }
+            })([\(items)]);
+            """
+            let truncatedJS = js.count > 100 ? (js.prefix(100) + "...") : js[...]
+            webView.evaluateJavaScript(js) { (_, error) in
+                if let error = error as NSError? {
+                    COWrapper.LOG_ERR("Error after \(truncatedJS): \(error.localizedDescription)")
+                    if let jsException = error.userInfo["WKJavaScriptExceptionMessage"] as? String {
+                        COWrapper.LOG_ERR("JavaScript exception: \(jsException)")
+                    }
                 }
             }
         }

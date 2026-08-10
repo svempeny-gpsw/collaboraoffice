@@ -20,16 +20,26 @@ final class StateManager: ObservableObject {
     @Published var zoomPercent: Int = 100
     /// LibreOffice doc type: `text`, `spreadsheet`, `presentation`, `drawing`.
     @Published var docType: String = "text"
-    /// Selected ribbon tab for Phase 4 shell (`home`, `insert`, `layout`).
+    /// Selected ribbon tab for Phase 4 shell.
     @Published var ribbonTab: RibbonTab = .home
+    /// Native Style sidebar visibility (COOL HTML sidebar stays hidden).
+    @Published var isSidebarVisible: Bool = false
 
     /// UNO short name → state string (`true` / `false` / `disabled` / …).
     @Published private(set) var commandState: [String: String] = [:]
+
+    /// Staging area for high-frequency COMMANDSTATECHANGED updates.
+    private var pendingCommandState: [String: String] = [:]
+    private var commandStateFlushScheduled = false
+    private var pendingModified: Bool?
 
     enum RibbonTab: String, CaseIterable, Identifiable {
         case home
         case insert
         case layout
+        case references
+        case review
+        case view
 
         var id: String { rawValue }
 
@@ -38,6 +48,9 @@ final class StateManager: ObservableObject {
             case .home: return "Home"
             case .insert: return "Insert"
             case .layout: return "Layout"
+            case .references: return "References"
+            case .review: return "Review"
+            case .view: return "View"
             }
         }
     }
@@ -84,7 +97,20 @@ final class StateManager: ObservableObject {
         }
     }
 
+    func setSidebarVisible(_ visible: Bool) {
+        DispatchQueue.main.async {
+            self.isSidebarVisible = visible
+        }
+    }
+
+    func toggleSidebarVisible() {
+        DispatchQueue.main.async {
+            self.isSidebarVisible.toggle()
+        }
+    }
+
     /// Apply a `COMMANDSTATECHANGED` payload (commandName is `.uno:Bold` form).
+    /// Coalesces rapid updates (~1 frame) so the toolbar does not rebuild per message.
     func applyCommandStateChange(_ change: CommandStateChange) {
         let shortName: String
         if let colon = change.commandName.firstIndex(of: ":") {
@@ -94,23 +120,45 @@ final class StateManager: ObservableObject {
         }
 
         DispatchQueue.main.async {
-            self.commandState[shortName] = change.state
+            self.pendingCommandState[shortName] = change.state
             if change.commandName == ".uno:ModifiedStatus" {
-                self.isModified = (change.state == "true")
+                self.pendingModified = (change.state == "true")
+            }
+            guard !self.commandStateFlushScheduled else { return }
+            self.commandStateFlushScheduled = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) { [weak self] in
+                self?.flushCommandState()
             }
         }
     }
 
+    private func flushCommandState() {
+        commandStateFlushScheduled = false
+        guard !pendingCommandState.isEmpty || pendingModified != nil else { return }
+
+        var merged = commandState
+        for (key, value) in pendingCommandState {
+            merged[key] = value
+        }
+        pendingCommandState.removeAll(keepingCapacity: true)
+        commandState = merged
+
+        if let modified = pendingModified {
+            isModified = modified
+            pendingModified = nil
+        }
+    }
+
     func state(forUnoShortName name: String) -> String? {
-        commandState[name]
+        pendingCommandState[name] ?? commandState[name]
     }
 
     func isChecked(_ unoShortName: String) -> Bool {
-        commandState[unoShortName] == "true"
+        state(forUnoShortName: unoShortName) == "true"
     }
 
     func isEnabled(_ unoShortName: String) -> Bool {
-        guard let state = commandState[unoShortName] else { return true }
+        guard let state = state(forUnoShortName: unoShortName) else { return true }
         return state != "disabled"
     }
 }
