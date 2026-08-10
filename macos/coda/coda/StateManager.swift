@@ -25,6 +25,13 @@ final class StateManager: ObservableObject {
     /// Native Style sidebar visibility (COOL HTML sidebar stays hidden).
     @Published var isSidebarVisible: Bool = false
 
+    /// Generic native-only UI toggles that have no COMMANDSTATECHANGED backing
+    /// (view modes, panel visibility, …) — keyed by a short local name so we
+    /// don't need a dedicated @Published var per toggle.
+    @Published private(set) var uiToggles: [String: Bool] = [
+        "ruler": true, "statusBar": true, "showComments": true
+    ]
+
     /// UNO short name → state string (`true` / `false` / `disabled` / …).
     @Published private(set) var commandState: [String: String] = [:]
 
@@ -33,13 +40,18 @@ final class StateManager: ObservableObject {
     private var commandStateFlushScheduled = false
     private var pendingModified: Bool?
 
+    /// The 9 ribbon tabs, matching the COOL notebookbar layout (File is the
+    /// Backstage entry point and isn't a ribbon content tab).
     enum RibbonTab: String, CaseIterable, Identifiable {
         case home
         case insert
         case layout
         case references
         case review
+        case format
+        case form
         case view
+        case help
 
         var id: String { rawValue }
 
@@ -50,7 +62,10 @@ final class StateManager: ObservableObject {
             case .layout: return "Layout"
             case .references: return "References"
             case .review: return "Review"
+            case .format: return "Format"
+            case .form: return "Form"
             case .view: return "View"
+            case .help: return "Help"
             }
         }
     }
@@ -106,6 +121,16 @@ final class StateManager: ObservableObject {
     func toggleSidebarVisible() {
         DispatchQueue.main.async {
             self.isSidebarVisible.toggle()
+        }
+    }
+
+    func isUIToggled(_ key: String) -> Bool {
+        uiToggles[key] ?? false
+    }
+
+    func toggleUI(_ key: String) {
+        DispatchQueue.main.async {
+            self.uiToggles[key] = !(self.uiToggles[key] ?? false)
         }
     }
 

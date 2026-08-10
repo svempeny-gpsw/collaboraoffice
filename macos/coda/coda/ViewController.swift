@@ -12,6 +12,8 @@ import Cocoa
 import UniformTypeIdentifiers
 import WebKit
 import SwiftUI
+import Combine
+import QuartzCore
 
 final class ConsoleController: NSWindowController {
     let webView: WKWebView
@@ -172,11 +174,21 @@ class ViewController: NSViewController, WKScriptMessageHandlerWithReply, WKNavig
     /// Native SwiftUI status bar
     var statusBarHostingView: NSHostingView<StatusBarView>!
 
+    /// Native SwiftUI Style/Character/Paragraph sidebar (replaces the COOL HTML sidebar).
+    var sidebarHostingView: NSHostingView<StyleSidebarView>!
+
+    /// Width of the native sidebar; animated between 0 (collapsed) and `Self.sidebarWidth`.
+    private var sidebarWidthConstraint: NSLayoutConstraint!
+
+    private static let sidebarWidth: CGFloat = 280
+
     /// State manager for SwiftUI components
     let stateManager = StateManager()
 
     /// Native → engine command bridge (UNO + chrome helpers)
     let commandBridge = DocumentCommandBridge()
+
+    private var cancellables = Set<AnyCancellable>()
 
     var consoleController: ConsoleController!
 
@@ -298,6 +310,19 @@ class ViewController: NSViewController, WKScriptMessageHandlerWithReply, WKNavig
         statusBarHostingView.translatesAutoresizingMaskIntoConstraints = false
         self.view.addSubview(statusBarHostingView)
 
+        // Add native SwiftUI Style/Character/Paragraph sidebar. Starts collapsed
+        // (width 0); StateManager.isSidebarVisible drives the animated width below.
+        sidebarHostingView = NSHostingView(rootView: StyleSidebarView(
+            onCommand: { [weak self] command in
+                self?.commandBridge.sendUno(command)
+            },
+            stateManager: stateManager
+        ))
+        sidebarHostingView.translatesAutoresizingMaskIntoConstraints = false
+        sidebarHostingView.wantsLayer = true
+        sidebarHostingView.layer?.masksToBounds = true
+        self.view.addSubview(sidebarHostingView)
+
         webView.translatesAutoresizingMaskIntoConstraints = false
         toolbarHostingView.translatesAutoresizingMaskIntoConstraints = false
         statusBarHostingView.translatesAutoresizingMaskIntoConstraints = false
@@ -307,13 +332,21 @@ class ViewController: NSViewController, WKScriptMessageHandlerWithReply, WKNavig
             toolbarHostingView.leadingAnchor.constraint(equalTo: self.view.leadingAnchor),
             toolbarHostingView.trailingAnchor.constraint(equalTo: self.view.trailingAnchor),
             toolbarHostingView.topAnchor.constraint(equalTo: self.view.topAnchor),
-            toolbarHostingView.heightAnchor.constraint(equalToConstant: 72),
+            // 9 ribbon tabs use bigger icon-over-label buttons (Insert/Layout/
+            // References/Review/Format/Form/View/Help) than Home's compact
+            // toolbar row, so this needs more headroom than the original 72pt.
+            toolbarHostingView.heightAnchor.constraint(equalToConstant: 88),
 
-            // WebView in the middle
+            // WebView fills the middle, to the left of the native sidebar
             webView.leadingAnchor.constraint(equalTo: self.view.leadingAnchor),
-            webView.trailingAnchor.constraint(equalTo: self.view.trailingAnchor),
+            webView.trailingAnchor.constraint(equalTo: sidebarHostingView.leadingAnchor),
             webView.topAnchor.constraint(equalTo: toolbarHostingView.bottomAnchor),
             webView.bottomAnchor.constraint(equalTo: statusBarHostingView.topAnchor),
+
+            // Native sidebar docks to the trailing edge, collapses to 0 width
+            sidebarHostingView.trailingAnchor.constraint(equalTo: self.view.trailingAnchor),
+            sidebarHostingView.topAnchor.constraint(equalTo: toolbarHostingView.bottomAnchor),
+            sidebarHostingView.bottomAnchor.constraint(equalTo: statusBarHostingView.topAnchor),
 
             // Status bar at the bottom
             statusBarHostingView.leadingAnchor.constraint(equalTo: self.view.leadingAnchor),
@@ -321,6 +354,20 @@ class ViewController: NSViewController, WKScriptMessageHandlerWithReply, WKNavig
             statusBarHostingView.bottomAnchor.constraint(equalTo: self.view.bottomAnchor),
             statusBarHostingView.heightAnchor.constraint(equalToConstant: 30)
         ])
+
+        sidebarWidthConstraint = sidebarHostingView.widthAnchor.constraint(equalToConstant: 0)
+        sidebarWidthConstraint.isActive = true
+
+        // Drive the sidebar's width from native state, wherever the toggle fires
+        // from (toolbar button, View > Show Sidebar menu, or the panel's own close
+        // button) — this is what actually lets the panel collapse/expand.
+        stateManager.$isSidebarVisible
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] visible in
+                self?.applySidebarVisibility(visible)
+            }
+            .store(in: &cancellables)
 
         if isUITesting {
             let scrollView = NSScrollView(frame: NSRect(x: -10000, y: 0, width: 100, height: 100))
@@ -340,6 +387,26 @@ class ViewController: NSViewController, WKScriptMessageHandlerWithReply, WKNavig
     deinit {
         if let h = webDriverHandle {
             WebDriverManager.shared.unregister(handle: h)
+        }
+    }
+
+    /// Animate the native sidebar open/closed and let the WebView canvas
+    /// reclaim (or give up) the width once the layout settles.
+    private func applySidebarVisibility(_ visible: Bool) {
+        guard let sidebarWidthConstraint else { return }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.18
+            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            context.allowsImplicitAnimation = true
+            sidebarWidthConstraint.animator().constant = visible ? Self.sidebarWidth : 0
+            self.view.layoutSubtreeIfNeeded()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            self?.commandBridge.evaluateJavaScript("""
+            if (window.app && window.app.map && typeof window.app.map.invalidateSize === 'function') {
+              window.app.map.invalidateSize();
+            }
+            """)
         }
     }
 

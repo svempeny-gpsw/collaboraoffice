@@ -11,6 +11,7 @@
 		30F405EA3029526B00463880 /* StatusBarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 30F405E73029526B00463880 /* StatusBarView.swift */; };
 		30F405EB3029526B00463880 /* SwiftUIToolbar.swift in Sources */ = {isa = PBXBuildFile; fileRef = 30F405E83029526B00463880 /* SwiftUIToolbar.swift */; };
 		30F405EC3029526B00463880 /* DocumentCommandBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 30F405ED3029526B00463880 /* DocumentCommandBridge.swift */; };
+		30F405EE3029526B00463880 /* StyleSidebarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 30F405EF3029526B00463880 /* StyleSidebarView.swift */; };
 		5C02902E606BD6410CA7B24A /* ProcUtil.cpp in Sources */ = {isa = PBXBuildFile; fileRef = EC95AFDE75BD0C4A66FE4558 /* ProcUtil.cpp */; };
 		5E7715000000000000000001 /* SettingsStorage.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5E7715000000000000000002 /* SettingsStorage.cpp */; };
 		5E7715000000000000000103 /* AIChatSession.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 5E7715000000000000000003 /* AIChatSession.cpp */; };
@@ -127,6 +128,7 @@
 		30F405E73029526B00463880 /* StatusBarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusBarView.swift; sourceTree = "<group>"; };
 		30F405E83029526B00463880 /* SwiftUIToolbar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SwiftUIToolbar.swift; sourceTree = "<group>"; };
 		30F405ED3029526B00463880 /* DocumentCommandBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DocumentCommandBridge.swift; sourceTree = "<group>"; };
+		30F405EF3029526B00463880 /* StyleSidebarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StyleSidebarView.swift; sourceTree = "<group>"; };
 		5E7715000000000000000002 /* SettingsStorage.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = SettingsStorage.cpp; path = ../../../../common/SettingsStorage.cpp; sourceTree = "<group>"; };
 		5E7715000000000000000003 /* AIChatSession.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = AIChatSession.cpp; path = ../../../../wsd/AIChatSession.cpp; sourceTree = "<group>"; };
 		5E7715000000000000000004 /* AIHttpTransport.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; name = AIHttpTransport.cpp; path = ../../../../common/AIHttpTransport.cpp; sourceTree = "<group>"; };
@@ -496,6 +498,7 @@
 				30F405E73029526B00463880 /* StatusBarView.swift */,
 				30F405E83029526B00463880 /* SwiftUIToolbar.swift */,
 				30F405ED3029526B00463880 /* DocumentCommandBridge.swift */,
+				30F405EF3029526B00463880 /* StyleSidebarView.swift */,
 				BE70D23B2FC4F13200FA34B7 /* ViewController.swift */,
 				BE70D2812FC4F1E400FA34B7 /* WebDriverHTTPServerBase.swift */,
 				BE70D23D2FC4F13200FA34B7 /* WebDriverManager.swift */,
@@ -976,6 +979,7 @@
 				30F405EA3029526B00463880 /* StatusBarView.swift in Sources */,
 				30F405EB3029526B00463880 /* SwiftUIToolbar.swift in Sources */,
 				30F405EC3029526B00463880 /* DocumentCommandBridge.swift in Sources */,
+				30F405EE3029526B00463880 /* StyleSidebarView.swift in Sources */,
 				BEA263732CBE38E20007435A /* Session.cpp in Sources */,
 				BE44ACC02D7EFDE900BFA3B2 /* DummyTraceEventEmitter.cpp in Sources */,
 				BE5FDE372DAD3DCF00C48DB2 /* LogUI.cpp in Sources */,

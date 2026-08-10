@@ -41,6 +41,33 @@ final class DocumentCommandBridge {
             applyParagraphStyle(String(command.dropFirst("style:".count)))
             return
         }
+        // Font name/size helpers: "font:Liberation Sans", "fontsize:14".
+        if command.hasPrefix("font:") {
+            setCharFontName(String(command.dropFirst("font:".count)))
+            return
+        }
+        if command.hasPrefix("fontsize:") {
+            if let pt = Double(command.dropFirst("fontsize:".count)) {
+                setFontHeight(pt)
+            }
+            return
+        }
+        // Color helpers: "fontcolor:FF0000", "highlight:FFFF00" (hex RGB, no #).
+        if command.hasPrefix("fontcolor:") {
+            setFontColor(hex: String(command.dropFirst("fontcolor:".count)))
+            return
+        }
+        if command.hasPrefix("highlight:") {
+            setHighlightColor(hex: String(command.dropFirst("highlight:".count)))
+            return
+        }
+        // Zoom helper: "zoom:150" → 150%.
+        if command.hasPrefix("zoom:") {
+            if let percent = Int(command.dropFirst("zoom:".count)) {
+                setZoomPercent(percent)
+            }
+            return
+        }
 
         let uno = Self.normalizeUno(command)
 
@@ -88,6 +115,63 @@ final class DocumentCommandBridge {
         let json = "{\"Style\":{\"type\":\"string\",\"value\":\"\(escapedStyle)\"}," +
             "\"FamilyName\":{\"type\":\"string\",\"value\":\"\(escapedFamily)\"}}"
         sendRawClientMessage("uno .uno:StyleApply " + json)
+    }
+
+    /// Set the character font family for the current selection/cursor.
+    /// NOTE: `CharFontName.FamilyName` matches LibreOffice's documented
+    /// .uno:CharFontName argument; verify against a COOL debug log if font
+    /// changes don't stick on your build.
+    func setCharFontName(_ name: String) {
+        let escaped = name.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let json = "{\"CharFontName.FamilyName\":{\"type\":\"string\",\"value\":\"\(escaped)\"}}"
+        sendRawClientMessage("uno .uno:CharFontName " + json)
+    }
+
+    /// Set the character font size (points) for the current selection/cursor.
+    func setFontHeight(_ points: Double) {
+        let json = "{\"FontHeight.Height\":{\"type\":\"float\",\"value\":\(points)}}"
+        sendRawClientMessage("uno .uno:FontHeight " + json)
+    }
+
+    /// Set font (text) color from a 6-digit hex RGB string (no leading `#`).
+    /// NOTE: best-effort argument shape — LO expects "Color" as a signed/
+    /// unsigned 24-bit RGB integer; verify against a COOL debug log.
+    func setFontColor(hex: String) {
+        guard let rgb = Int(hex, radix: 16) else { return }
+        let json = "{\"Color\":{\"type\":\"long\",\"value\":\(rgb)}}"
+        sendRawClientMessage("uno .uno:Color " + json)
+    }
+
+    /// Set highlight (character background) color from a 6-digit hex RGB string.
+    /// NOTE: best-effort argument shape, same caveat as `setFontColor`.
+    func setHighlightColor(hex: String) {
+        guard let rgb = Int(hex, radix: 16) else { return }
+        let json = "{\"Color\":{\"type\":\"long\",\"value\":\(rgb)}}"
+        sendRawClientMessage("uno .uno:BackColor " + json)
+    }
+
+    /// Best-effort call into `window.app.map` / `window.app.map.uiManager`,
+    /// guarded so an unrecognized COOL API surface silently no-ops instead of
+    /// throwing. `jsBody` can reference the `map` and `ui` locals.
+    func invokeMapUI(_ jsBody: String) {
+        evaluateJavaScript("""
+        (function() {
+          try {
+            var map = window.app && window.app.map;
+            var ui = map && map.uiManager;
+            \(jsBody)
+          } catch (e) {
+            console.warn('coda invokeMapUI:', e);
+          }
+        })();
+        """)
+    }
+
+    /// Set absolute zoom percent (e.g. 100, 150) via the map API.
+    func setZoomPercent(_ percent: Int) {
+        invokeMapUI("if (map && typeof map.setZoom === 'function') { map.setZoom(\(percent) / 100); }")
+        stateManager?.setZoomPercent(percent)
     }
 
     /// Forward an arbitrary client protocol message (tile, load, clientzoom, …).
