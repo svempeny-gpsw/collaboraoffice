@@ -11,6 +11,7 @@
 import Cocoa
 import UniformTypeIdentifiers
 import WebKit
+import SwiftUI
 
 final class ConsoleController: NSWindowController {
     let webView: WKWebView
@@ -165,6 +166,15 @@ class ViewController: NSViewController, WKScriptMessageHandlerWithReply, WKNavig
     /// The actual webview holding the document.
     var webView: WKWebView!
 
+    /// Native SwiftUI toolbar
+    var toolbarHostingView: NSHostingView<SwiftUIToolbar>!
+    
+    /// Native SwiftUI status bar
+    var statusBarHostingView: NSHostingView<StatusBarView>!
+    
+    /// State manager for SwiftUI components
+    let stateManager = StateManager()
+
     var consoleController: ConsoleController!
 
     var presentationController: PresentationController!
@@ -211,12 +221,43 @@ class ViewController: NSViewController, WKScriptMessageHandlerWithReply, WKNavig
 
         webView.setAccessibilityIdentifier("CODA.DocumentWebView")
 
+        // Add native SwiftUI toolbar
+        toolbarHostingView = NSHostingView(rootView: SwiftUIToolbar(
+            onCommand: { [weak self] command in
+                self?.dispatchUNOCommand(command)
+            },
+            stateManager: stateManager
+        ))
+        toolbarHostingView.translatesAutoresizingMaskIntoConstraints = false
+        self.view.addSubview(toolbarHostingView)
+        
+        // Add native SwiftUI status bar
+        statusBarHostingView = NSHostingView(rootView: StatusBarView(stateManager: stateManager))
+        statusBarHostingView.translatesAutoresizingMaskIntoConstraints = false
+        self.view.addSubview(statusBarHostingView)
+
         webView.translatesAutoresizingMaskIntoConstraints = false
+        toolbarHostingView.translatesAutoresizingMaskIntoConstraints = false
+        statusBarHostingView.translatesAutoresizingMaskIntoConstraints = false
+        
         NSLayoutConstraint.activate([
+            // Toolbar at the top
+            toolbarHostingView.leadingAnchor.constraint(equalTo: self.view.leadingAnchor),
+            toolbarHostingView.trailingAnchor.constraint(equalTo: self.view.trailingAnchor),
+            toolbarHostingView.topAnchor.constraint(equalTo: self.view.topAnchor),
+            toolbarHostingView.heightAnchor.constraint(equalToConstant: 50),
+            
+            // WebView in the middle
             webView.leadingAnchor.constraint(equalTo: self.view.leadingAnchor),
             webView.trailingAnchor.constraint(equalTo: self.view.trailingAnchor),
-            webView.topAnchor.constraint(equalTo: self.view.topAnchor),
-            webView.bottomAnchor.constraint(equalTo: self.view.bottomAnchor)
+            webView.topAnchor.constraint(equalTo: toolbarHostingView.bottomAnchor),
+            webView.bottomAnchor.constraint(equalTo: statusBarHostingView.topAnchor),
+            
+            // Status bar at the bottom
+            statusBarHostingView.leadingAnchor.constraint(equalTo: self.view.leadingAnchor),
+            statusBarHostingView.trailingAnchor.constraint(equalTo: self.view.trailingAnchor),
+            statusBarHostingView.bottomAnchor.constraint(equalTo: self.view.bottomAnchor),
+            statusBarHostingView.heightAnchor.constraint(equalToConstant: 30)
         ])
 
         if isUITesting {
@@ -246,7 +287,24 @@ class ViewController: NSViewController, WKScriptMessageHandlerWithReply, WKNavig
     func loadDocument(_ document: Document) {
         self.document = document
         let permission = document.isWelcome ? "view" : "edit"
+        
+        // Update state manager
+        if let fileURL = document.fileURL {
+            stateManager.setDocumentURL(fileURL)
+            stateManager.setLoading(true)
+            stateManager.updateStatus("Loading: \(fileURL.lastPathComponent)")
+        } else {
+            stateManager.setLoading(true)
+            stateManager.updateStatus("Loading document...")
+        }
+        
         self.document.loadDocumentInWebView(webView: webView, permission: permission, isWelcome: document.isWelcome)
+        
+        // Reset loading state after a delay
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            self?.stateManager.setLoading(false)
+            self?.stateManager.updateStatus("Ready")
+        }
     }
 
     /**
@@ -984,6 +1042,37 @@ class ViewController: NSViewController, WKScriptMessageHandlerWithReply, WKNavig
 
         // Bring back the menu bar and Dock.
         NSApp.presentationOptions = []
+    }
+
+    /// Dispatch UNO command from SwiftUI toolbar to the webview
+    private func dispatchUNOCommand(_ command: String) {
+        print("Dispatching UNO command: \(command)")
+        stateManager.updateStatus("Executing: \(command)")
+        
+        // Process on background thread to avoid blocking UI
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            
+            // JavaScript methods to try for UNO command execution
+            let jsCommands = [
+                "window.post && window.post('uno', '\(command)');",
+                "if (window.L && window.L.LOUtil && window.L.LOUtil.postMessage) { window.L.LOUtil.postMessage('uno', '\(command)'); }",
+                "if (window.map && window.map._docLayer) { window.map._docLayer._dispatch('.uno:\(command)'); }",
+                "if (window.app && window.app.socket) { window.app.socket.send('uno ' + '\(command)'); }"
+            ]
+            
+            // Execute WebView commands on main thread (required for WebView)
+            DispatchQueue.main.async {
+                for js in jsCommands {
+                    self.webView.evaluateJavaScript(js, completionHandler: nil)
+                }
+                
+                // Update status after command execution
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                    self.stateManager.updateStatus("Ready")
+                }
+            }
+        }
     }
 
     func webViewDidClose(_ webView: WKWebView) {
