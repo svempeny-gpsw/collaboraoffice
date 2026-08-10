@@ -168,12 +168,15 @@ class ViewController: NSViewController, WKScriptMessageHandlerWithReply, WKNavig
 
     /// Native SwiftUI toolbar
     var toolbarHostingView: NSHostingView<SwiftUIToolbar>!
-    
+
     /// Native SwiftUI status bar
     var statusBarHostingView: NSHostingView<StatusBarView>!
-    
+
     /// State manager for SwiftUI components
     let stateManager = StateManager()
+
+    /// Native → engine command bridge (UNO + chrome helpers)
+    let commandBridge = DocumentCommandBridge()
 
     var consoleController: ConsoleController!
 
@@ -201,6 +204,24 @@ class ViewController: NSViewController, WKScriptMessageHandlerWithReply, WKNavig
         contentController.addScriptMessageHandler(self, contentWorld: .page, name: "lok")
         ViewController.addDiagnosticMessageHandlers(to: contentController, handler: self)
 
+        // Inject CSS early so COOL chrome never flashes before hideCoolChrome().
+        let chromeHideScript = WKUserScript(
+            source: """
+            (function() {
+              var style = document.createElement('style');
+              style.id = 'coda-native-shell-css';
+              style.textContent = [
+                '#toolbar-up, #toolbar-down, .notebookbar, .notebookbar-tabs-container,',
+                '#main-menu, #document-header, #menubar, .main-nav, #toolbar-wrapper',
+                '{ display: none !important; }'
+              ].join(' ');
+              document.documentElement.appendChild(style);
+            })();
+            """,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true)
+        contentController.addUserScript(chromeHideScript)
+
         let config = WKWebViewConfiguration()
         config.preferences.isElementFullscreenEnabled = true
         config.userContentController = contentController
@@ -221,16 +242,22 @@ class ViewController: NSViewController, WKScriptMessageHandlerWithReply, WKNavig
 
         webView.setAccessibilityIdentifier("CODA.DocumentWebView")
 
+        commandBridge.webView = webView
+        commandBridge.stateManager = stateManager
+
         // Add native SwiftUI toolbar
         toolbarHostingView = NSHostingView(rootView: SwiftUIToolbar(
             onCommand: { [weak self] command in
-                self?.dispatchUNOCommand(command)
+                self?.commandBridge.sendUno(command)
+            },
+            onToggleSidebar: { [weak self] in
+                self?.commandBridge.toggleSidebar()
             },
             stateManager: stateManager
         ))
         toolbarHostingView.translatesAutoresizingMaskIntoConstraints = false
         self.view.addSubview(toolbarHostingView)
-        
+
         // Add native SwiftUI status bar
         statusBarHostingView = NSHostingView(rootView: StatusBarView(stateManager: stateManager))
         statusBarHostingView.translatesAutoresizingMaskIntoConstraints = false
@@ -239,20 +266,20 @@ class ViewController: NSViewController, WKScriptMessageHandlerWithReply, WKNavig
         webView.translatesAutoresizingMaskIntoConstraints = false
         toolbarHostingView.translatesAutoresizingMaskIntoConstraints = false
         statusBarHostingView.translatesAutoresizingMaskIntoConstraints = false
-        
+
         NSLayoutConstraint.activate([
-            // Toolbar at the top
+            // Toolbar at the top (tab bar + command row)
             toolbarHostingView.leadingAnchor.constraint(equalTo: self.view.leadingAnchor),
             toolbarHostingView.trailingAnchor.constraint(equalTo: self.view.trailingAnchor),
             toolbarHostingView.topAnchor.constraint(equalTo: self.view.topAnchor),
-            toolbarHostingView.heightAnchor.constraint(equalToConstant: 50),
-            
+            toolbarHostingView.heightAnchor.constraint(equalToConstant: 72),
+
             // WebView in the middle
             webView.leadingAnchor.constraint(equalTo: self.view.leadingAnchor),
             webView.trailingAnchor.constraint(equalTo: self.view.trailingAnchor),
             webView.topAnchor.constraint(equalTo: toolbarHostingView.bottomAnchor),
             webView.bottomAnchor.constraint(equalTo: statusBarHostingView.topAnchor),
-            
+
             // Status bar at the bottom
             statusBarHostingView.leadingAnchor.constraint(equalTo: self.view.leadingAnchor),
             statusBarHostingView.trailingAnchor.constraint(equalTo: self.view.trailingAnchor),
@@ -286,24 +313,38 @@ class ViewController: NSViewController, WKScriptMessageHandlerWithReply, WKNavig
      */
     func loadDocument(_ document: Document) {
         self.document = document
+        commandBridge.document = document
         let permission = document.isWelcome ? "view" : "edit"
-        
+
         // Update state manager
         if let fileURL = document.fileURL {
             stateManager.setDocumentURL(fileURL)
             stateManager.setLoading(true)
             stateManager.updateStatus("Loading: \(fileURL.lastPathComponent)")
         } else {
+            stateManager.setDocumentURL(nil)
             stateManager.setLoading(true)
             stateManager.updateStatus("Loading document...")
         }
-        
+
         self.document.loadDocumentInWebView(webView: webView, permission: permission, isWelcome: document.isWelcome)
-        
-        // Reset loading state after a delay
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        // After cool.html is up, strip remaining COOL chrome and sync shell state.
+        commandBridge.hideCoolChrome()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            self?.commandBridge.hideCoolChrome()
+            self?.commandBridge.refreshDocTypeFromWebView()
+            self?.commandBridge.refreshZoomFromWebView()
             self?.stateManager.setLoading(false)
             self?.stateManager.updateStatus("Ready")
+        }
+        // A second pass once the map / notebookbar has finished initializing.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            self?.commandBridge.hideCoolChrome()
+            self?.commandBridge.refreshDocTypeFromWebView()
+            self?.commandBridge.refreshZoomFromWebView()
         }
     }
 
@@ -386,12 +427,13 @@ class ViewController: NSViewController, WKScriptMessageHandlerWithReply, WKNavig
                             let state = try JSONDecoder().decode(CommandStateChange.self, from: data)
 
                             // Has the modification state of the document changed?
-                            // This is smportant for saving which has to copy the document from the temporary location.
+                            // This is important for saving which has to copy the document from the temporary location.
                             if state.commandName == ".uno:ModifiedStatus" {
                                 document?.isModified = (state.state == "true")
                             }
 
-                            // remember states of the commands for app menu handling
+                            // Feed SwiftUI shell + macOS menu enablement.
+                            stateManager.applyCommandStateChange(state)
                             if let windowController = view.window?.windowController as? WindowController {
                                 windowController.handleCommandStateChange(state)
                             }
@@ -1044,36 +1086,25 @@ class ViewController: NSViewController, WKScriptMessageHandlerWithReply, WKNavig
         NSApp.presentationOptions = []
     }
 
-    /// Dispatch UNO command from SwiftUI toolbar to the webview
-    private func dispatchUNOCommand(_ command: String) {
-        print("Dispatching UNO command: \(command)")
-        stateManager.updateStatus("Executing: \(command)")
-        
-        // Process on background thread to avoid blocking UI
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self = self else { return }
-            
-            // JavaScript methods to try for UNO command execution
-            let jsCommands = [
-                "window.post && window.post('uno', '\(command)');",
-                "if (window.L && window.L.LOUtil && window.L.LOUtil.postMessage) { window.L.LOUtil.postMessage('uno', '\(command)'); }",
-                "if (window.map && window.map._docLayer) { window.map._docLayer._dispatch('.uno:\(command)'); }",
-                "if (window.app && window.app.socket) { window.app.socket.send('uno ' + '\(command)'); }"
-            ]
-            
-            // Execute WebView commands on main thread (required for WebView)
-            DispatchQueue.main.async {
-                for js in jsCommands {
-                    self.webView.evaluateJavaScript(js, completionHandler: nil)
-                }
-                
-                // Update status after command execution
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                    self.stateManager.updateStatus("Ready")
-                }
-            }
-        }
+    /// Dispatch UNO command from SwiftUI toolbar / menus to the engine.
+    func dispatchUNOCommand(_ command: String) {
+        commandBridge.sendUno(command)
     }
+
+    // MARK: - Format / Edit menu actions (first-responder chain)
+
+    @objc func menuBold(_ sender: Any?) { commandBridge.sendUno(".uno:Bold") }
+    @objc func menuItalic(_ sender: Any?) { commandBridge.sendUno(".uno:Italic") }
+    @objc func menuUnderline(_ sender: Any?) { commandBridge.sendUno(".uno:Underline") }
+    @objc func menuAlignLeft(_ sender: Any?) { commandBridge.sendUno(".uno:AlignLeft") }
+    @objc func menuAlignCenter(_ sender: Any?) { commandBridge.sendUno(".uno:AlignHorizontalCenter") }
+    @objc func menuAlignRight(_ sender: Any?) { commandBridge.sendUno(".uno:AlignRight") }
+    @objc func menuAlignJustify(_ sender: Any?) { commandBridge.sendUno(".uno:AlignBlock") }
+
+    @objc func undo(_ sender: Any?) { commandBridge.sendUno(".uno:Undo") }
+    @objc func redo(_ sender: Any?) { commandBridge.sendUno(".uno:Redo") }
+
+    @objc func toggleSidebar(_ sender: Any?) { commandBridge.toggleSidebar() }
 
     func webViewDidClose(_ webView: WKWebView) {
         // Closing either window ends the show and tears down the other too.

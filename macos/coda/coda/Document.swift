@@ -41,6 +41,10 @@ class Document: NSDocument {
     /// The webview that contains the document.
     var webView: WKWebView!
 
+    /// Pending FakeWebSocket.onmessage JS snippets coalesced onto the next main-runloop turn.
+    private var pendingJSMessages: [String] = []
+    private var jsFlushScheduled = false
+
     /// The URL of the temporary directory where the document's working files are stored.
     private var tempDirectoryURL: URL?
 
@@ -543,7 +547,8 @@ class Document: NSDocument {
             URLQueryItem(name: "file_path", value: tempFileURL!.absoluteString),
             URLQueryItem(name: "permission", value: permission),
             URLQueryItem(name: "appdocid", value: "\(self.appDocId)"),
-            URLQueryItem(name: "userinterfacemode", value: "notebookbar"),
+            // Classic/compact: native SwiftUI shell owns the ribbon; WebView is canvas-first.
+            URLQueryItem(name: "userinterfacemode", value: "classic"),
         ]
 
         // Add lang and (potentially) darkTheme
@@ -638,14 +643,45 @@ class Document: NSDocument {
         let truncatedJS = js.count > 100 ? (js.prefix(100) + "...") : js[...]
         COWrapper.LOG_TRC("Evaluating JavaScript: \(truncatedJS)")
 
-        // Evaluate on main queue
+        // Coalesce onto the main queue: one evaluateJavaScript per runloop turn
+        // (or sooner for binary tiles / large batches) instead of N separate calls.
+        let flushImmediately = binaryMessage
         DispatchQueue.main.async {
-            self.webView.evaluateJavaScript(js) { (obj, error) in
-                if let error = error as NSError? {
-                    COWrapper.LOG_ERR("Error after \(truncatedJS): \(error.localizedDescription)")
-                    if let jsException = error.userInfo["WKJavaScriptExceptionMessage"] as? String {
-                        COWrapper.LOG_ERR("JavaScript exception: \(jsException)")
-                    }
+            self.enqueueJSMessage(js, flushImmediately: flushImmediately)
+        }
+    }
+
+    private func enqueueJSMessage(_ js: String, flushImmediately: Bool) {
+        pendingJSMessages.append(js)
+        if flushImmediately || pendingJSMessages.count >= 12 {
+            flushPendingJSMessages()
+            return
+        }
+        guard !jsFlushScheduled else { return }
+        jsFlushScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            self?.flushPendingJSMessages()
+        }
+    }
+
+    private func flushPendingJSMessages() {
+        jsFlushScheduled = false
+        guard !pendingJSMessages.isEmpty else { return }
+        guard let webView = self.webView else {
+            pendingJSMessages.removeAll(keepingCapacity: true)
+            return
+        }
+
+        let batch = pendingJSMessages
+        pendingJSMessages.removeAll(keepingCapacity: true)
+        let js = batch.joined()
+        let truncatedJS = js.count > 100 ? (js.prefix(100) + "...") : js[...]
+
+        webView.evaluateJavaScript(js) { (_, error) in
+            if let error = error as NSError? {
+                COWrapper.LOG_ERR("Error after \(truncatedJS): \(error.localizedDescription)")
+                if let jsException = error.userInfo["WKJavaScriptExceptionMessage"] as? String {
+                    COWrapper.LOG_ERR("JavaScript exception: \(jsException)")
                 }
             }
         }
