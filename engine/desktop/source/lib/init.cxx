@@ -114,8 +114,14 @@
 #include <com/sun/star/connection/XConnection.hpp>
 #include <com/sun/star/document/MacroExecMode.hpp>
 #include <com/sun/star/beans/XPropertySet.hpp>
+#include <com/sun/star/beans/PropertyValue.hpp>
 #include <com/sun/star/container/XNameAccess.hpp>
 #include <com/sun/star/document/XTypeDetection.hpp>
+#include <com/sun/star/frame/XController.hpp>
+#include <com/sun/star/table/BorderLine2.hpp>
+#include <com/sun/star/table/ShadowFormat.hpp>
+#include <com/sun/star/text/XTextViewCursorSupplier.hpp>
+#include <com/sun/star/text/XTextViewCursor.hpp>
 #include <com/sun/star/frame/Desktop.hpp>
 #include <com/sun/star/frame/DispatchResultEvent.hpp>
 #include <com/sun/star/frame/DispatchResultState.hpp>
@@ -5980,6 +5986,421 @@ static void lcl_reportSaveResult(LibLODocument_Impl* pDocument, int nView, const
     SAL_WARN("kit", "Could not report .uno:Save result: no callback handler");
 }
 
+extern "C++"
+{
+namespace
+{
+// ---------------------------------------------------------------------------
+// Inspire direct character attributes (no dialog, no jsdialog round trip).
+//
+// The native sidebar reads and writes character-level attributes that have
+// no .uno: command and no state channel - the Border page's presets, color,
+// padding and shadow, pair kerning, optical sizing, hidden text, individual
+// words. Holding CharacterPropertiesDialog open invisibly to reach those
+// controls proved fragile (a 2026-10-20 capture shows the held window being
+// cancelled every ~0.8s by outside traffic, with the sidebar's writes racing
+// into the dead ids), so these entry points go straight at the same UNO
+// properties the dialog's pages bind to: properties of the text view
+// cursor's selection, exactly what the dialog's Reset() snapshots.
+//
+// They run on the kit thread under doc_postUnoCommand /
+// doc_getCommandValues's existing SolarMutexGuard, and are ABI-safe:
+// ordinary branches on the command string inside functions that already
+// exist, so the COKitDocumentClass vtable is untouched.
+//
+// This is an anonymous namespace *inside* the file's extern "C" block on
+// purpose: the helpers need C++ language linkage (one is a template), which
+// a nested namespace restores.
+
+/// The view cursor's property set, or an empty reference when the document
+/// kind has none (Calc: its controller is not a TextViewCursorSupplier).
+static uno::Reference<beans::XPropertySet> lcl_getViewCursorProps()
+{
+    uno::Reference<beans::XPropertySet> xProps;
+    try
+    {
+        SfxViewShell* pViewShell = SfxViewShell::Current();
+        if (!pViewShell)
+            return xProps;
+        uno::Reference<css::frame::XController> xController = pViewShell->GetController();
+        if (!xController)
+            return xProps;
+        uno::Reference<css::text::XTextViewCursorSupplier> xSupplier(xController,
+                                                                          uno::UNO_QUERY);
+        if (!xSupplier)
+            return xProps;
+        xProps.set(xSupplier->getViewCursor(), uno::UNO_QUERY);
+    }
+    catch (const uno::Exception&)
+    {
+        // Left empty; callers answer with no data rather than an error.
+    }
+    return xProps;
+}
+
+/// Emit one scalar the way unoAnyToJson spells scalars ({"type","value"} as
+/// strings), so the app-side parser stays uniform.
+template <typename T> static void lcl_putCharValue(tools::JsonWriter& rJson, const char* pName,
+                                                   const cpo::uno::Any& rAny)
+{
+    if constexpr (std::is_same_v<T, bool>)
+    {
+        bool b = false;
+        if (rAny >>= b)
+        {
+            auto aNode = rJson.startNode(pName);
+            rJson.put("type", "boolean");
+            rJson.put("value", b ? "true" : "false");
+        }
+    }
+    else
+    {
+        T v = 0;
+        if (rAny >>= v)
+        {
+            auto aNode = rJson.startNode(pName);
+            rJson.put("type", "long");
+            rJson.put("value", OString::number(static_cast<sal_Int64>(v)));
+        }
+    }
+}
+
+/// One BorderLine2 as a field map the app's parser reads back (fields as
+/// raw JSON members - the struct maps are not type/value scalars).
+static void lcl_putBorderLine2(tools::JsonWriter& rJson, const char* pName,
+                               const table::BorderLine2& rLine)
+{
+    auto aNode = rJson.startNode(pName);
+    rJson.put("type", "com.sun.star.table.BorderLine2");
+    auto aValueNode = rJson.startNode("value");
+    rJson.put("Color", static_cast<sal_Int64>(rLine.Color));
+    rJson.put("InnerLineWidth", static_cast<sal_Int64>(rLine.InnerLineWidth));
+    rJson.put("OuterLineWidth", static_cast<sal_Int64>(rLine.OuterLineWidth));
+    rJson.put("LineDistance", static_cast<sal_Int64>(rLine.LineDistance));
+    rJson.put("LineStyle", static_cast<sal_Int64>(rLine.LineStyle));
+    rJson.put("LineWidth", static_cast<sal_Int64>(rLine.LineWidth));
+}
+
+/// Read the whole character-attribute block for the current selection.
+///
+/// Returned JSON (single line in practice): every scalar as
+/// {"type","value"}, the four border edges as BorderLine2 field maps, the
+/// per-edge padding distances, and the shadow as a ShadowFormat field map.
+/// A property the document type does not carry is simply absent; the app
+/// keeps its last known value for absent fields.
+static char* lcl_getCharAttributes()
+{
+    uno::Reference<beans::XPropertySet> xProps = lcl_getViewCursorProps();
+    if (!xProps)
+        return nullptr;
+
+    tools::JsonWriter aJson;
+    try
+    {
+        lcl_putCharValue<bool>(aJson, "hidden", xProps->getPropertyValue(u"CharHidden"_ustr));
+        lcl_putCharValue<sal_Int16>(aJson, "caseMap", xProps->getPropertyValue(u"CharCaseMap"_ustr));
+        lcl_putCharValue<sal_Int16>(aJson, "kerning", xProps->getPropertyValue(u"CharKerning"_ustr));
+        lcl_putCharValue<bool>(aJson, "autoKerning", xProps->getPropertyValue(u"CharAutoKerning"_ustr));
+        lcl_putCharValue<bool>(aJson, "wordMode", xProps->getPropertyValue(u"CharWordMode"_ustr));
+        lcl_putCharValue<bool>(aJson, "noHyphenation", xProps->getPropertyValue(u"CharNoHyphenation"_ustr));
+        lcl_putCharValue<bool>(aJson, "opticalSizing", xProps->getPropertyValue(u"CharOpticalSizing"_ustr));
+        lcl_putCharValue<sal_Int16>(aJson, "relief", xProps->getPropertyValue(u"CharRelief"_ustr));
+        lcl_putCharValue<bool>(aJson, "shadowed", xProps->getPropertyValue(u"CharShadowed"_ustr));
+        lcl_putCharValue<sal_Int16>(aJson, "transparence", xProps->getPropertyValue(u"CharTransparence"_ustr));
+
+        for (const auto& rNamed :
+             { std::pair<const char*, const char*>{ "leftBorder", "CharLeftBorder" },
+               { "rightBorder", "CharRightBorder" },
+               { "topBorder", "CharTopBorder" },
+               { "bottomBorder", "CharBottomBorder" } })
+        {
+            table::BorderLine2 aRead;
+            OUString aPropName(rNamed.second, strlen(rNamed.second), RTL_TEXTENCODING_UTF8);
+            if (xProps->getPropertyValue(aPropName) >>= aRead)
+                lcl_putBorderLine2(aJson, rNamed.first, aRead);
+        }
+
+        lcl_putCharValue<sal_Int32>(aJson, "borderDistance",
+                                    xProps->getPropertyValue(u"CharBorderDistance"_ustr));
+        lcl_putCharValue<sal_Int32>(aJson, "paddingLeft",
+                                    xProps->getPropertyValue(u"CharLeftBorderDistance"_ustr));
+        lcl_putCharValue<sal_Int32>(aJson, "paddingRight",
+                                    xProps->getPropertyValue(u"CharRightBorderDistance"_ustr));
+        lcl_putCharValue<sal_Int32>(aJson, "paddingTop",
+                                    xProps->getPropertyValue(u"CharTopBorderDistance"_ustr));
+        lcl_putCharValue<sal_Int32>(aJson, "paddingBottom",
+                                    xProps->getPropertyValue(u"CharBottomBorderDistance"_ustr));
+
+        table::ShadowFormat aShadow;
+        if (xProps->getPropertyValue(u"CharShadowFormat"_ustr) >>= aShadow)
+        {
+            auto aNode = aJson.startNode("shadow");
+            aJson.put("type", "com.sun.star.table.ShadowFormat");
+            auto aValueNode = aJson.startNode("value");
+            aJson.put("Location", static_cast<sal_Int64>(aShadow.Location));
+            aJson.put("ShadowWidth", static_cast<sal_Int64>(aShadow.ShadowWidth));
+            aJson.put("IsTransparent", aShadow.IsTransparent);
+            aJson.put("Color", static_cast<sal_Int64>(aShadow.Color));
+        }
+    }
+    catch (const uno::Exception&)
+    {
+        // A kind that does not carry one of these answers with what it has.
+    }
+    return convertOString(aJson.finishAndGetAsOString());
+}
+
+/// Write one character attribute from an already-parsed (property, value)
+/// pair. The write is the same property write the dialog's pages perform on
+/// the text view cursor - rejected writes are logged, never thrown.
+static bool lcl_setCharAttribute(const OUString& rPropertyName, const cpo::uno::Any& rValue)
+{
+    if (rPropertyName.isEmpty() || !rValue.hasValue())
+        return false;
+
+    uno::Reference<beans::XPropertySet> xProps = lcl_getViewCursorProps();
+    if (!xProps)
+        return false;
+
+    try
+    {
+        xProps->setPropertyValue(rPropertyName, rValue);
+        return true;
+    }
+    catch (const uno::Exception&)
+    {
+        SAL_WARN("kit", "Inspire setCharAttribute: write of <" << rPropertyName
+                                                               << "> was rejected by the document");
+        return false;
+    }
+}
+
+/// Parse the `.inspire:SetCharAttribute` argument JSON and build the value
+/// with its *declared* UNO type. This deliberately avoids
+/// `jsonToPropertyValuesVector`/`jsonToUnoAny`: that generic decoder builds
+/// struct arguments field by field through reflection, and the reflection
+/// field-setter (`IdlCompFieldImpl::set`) performs no cross-type coercion -
+/// a `long` Any against a `short` or enum field throws
+/// `IllegalArgumentException` and, uncaught on the kit thread, terminates
+/// the process (the 2026-10-20 border-shadow SIGABRT). jsonToUnoAny also has
+/// no scalar case for enums at all, so even a "correct" type name cannot
+/// express `ShadowLocation`. Hand construction is deterministic:
+///
+///     {"property":{"type":"string","value":"CharHidden"},
+///      "bool":{"type":"boolean","value":"true"}}
+///     {"property":{"type":"string","value":"CharBorderDistance"},
+///      "long":{"type":"long","value":"80"}}
+///     {"property":{...,"value":"CharLeftBorder"},
+///      "border":{"type":"com.sun.star.table.BorderLine2","value":{
+///          "Color":"0","InnerLineWidth":"0","OuterLineWidth":"18",
+///          "LineDistance":"0","LineStyle":"0","LineWidth":"18"}}}
+///     {"property":{...,"value":"CharShadowFormat"},
+///      "format":{"type":"com.sun.star.table.ShadowFormat","value":{
+///          "Location":"4","ShadowWidth":"180",
+///          "IsTransparent":"false","Color":"0"}}}
+///
+/// The `type` members are documentation (matching what the app's Swift
+/// builders emit); this parser reads only the `value` strings. Every scalar
+/// is accepted in both spellings the app has used - the nested
+/// `"Field":{"type":"long","value":"18"}` map and the bare
+/// `"Field":"18"` string. Returns false (and clears both outputs) for
+/// anything malformed - a rejected write is a no-op, never a crash.
+static bool lcl_inspireSetCharAttributeJSON(const char* pJSON, OUString& rProperty,
+                                            cpo::uno::Any& rValue)
+{
+    rProperty.clear();
+    rValue.clear();
+    if (!pJSON || pJSON[0] == '\0')
+        return false;
+
+    boost::property_tree::ptree aTree;
+    try
+    {
+        std::istringstream aStream(pJSON);
+        boost::property_tree::read_json(aStream, aTree);
+    }
+    catch (const std::exception&)
+    {
+        SAL_WARN("kit", "Inspire setCharAttribute: unparseable argument JSON");
+        return false;
+    }
+
+    // The scalar a node carries: its "value" child when the nested
+    // type/value map spelling is used, the node's own data for a bare
+    // string. Empty for a node with neither.
+    auto lcl_scalar = [](const boost::property_tree::ptree& rNode) -> std::string {
+        if (auto aValue = rNode.get_optional<std::string>("value"))
+            return *aValue;
+        return rNode.data();
+    };
+
+    auto aPropertyTree = aTree.get_child_optional("property");
+    if (!aPropertyTree)
+        return false;
+    const std::string aPropertyName = lcl_scalar(*aPropertyTree);
+    if (aPropertyName.empty())
+        return false;
+    rProperty = OUString::fromUtf8(aPropertyName);
+
+    auto lcl_intArg = [lcl_scalar](const boost::property_tree::ptree& rNode) -> sal_Int64 {
+        return o3tl::toInt64(lcl_scalar(rNode));
+    };
+    auto lcl_field = [lcl_intArg](const boost::property_tree::ptree& rFields,
+                                  const char* pName) -> sal_Int64 {
+        auto aNode = rFields.get_child_optional(pName);
+        return aNode ? lcl_intArg(*aNode) : 0;
+    };
+
+    if (auto aNode = aTree.get_child_optional("bool"))
+    {
+        const std::string aValue = lcl_scalar(*aNode);
+        if (aValue.empty())
+            return false;
+        rValue <<= (aValue == "true" || aValue == "1");
+        return true;
+    }
+    if (auto aNode = aTree.get_child_optional("long"))
+    {
+        rValue <<= static_cast<sal_Int32>(lcl_intArg(*aNode));
+        return true;
+    }
+    if (auto aNode = aTree.get_child_optional("border"))
+    {
+        auto aFields = aNode->get_child_optional("value");
+        if (!aFields)
+            return false;
+        // Field types exactly as table/BorderLine.idl + BorderLine2.idl
+        // declare them: Color is util::Color (unsigned long), the width
+        // triple and LineStyle are short, LineWidth is unsigned long.
+        table::BorderLine2 aLine;
+        aLine.Color = static_cast<sal_uInt32>(lcl_field(*aFields, "Color"));
+        aLine.InnerLineWidth = static_cast<sal_Int16>(lcl_field(*aFields, "InnerLineWidth"));
+        aLine.OuterLineWidth = static_cast<sal_Int16>(lcl_field(*aFields, "OuterLineWidth"));
+        aLine.LineDistance = static_cast<sal_Int16>(lcl_field(*aFields, "LineDistance"));
+        aLine.LineStyle = static_cast<sal_Int16>(lcl_field(*aFields, "LineStyle"));
+        aLine.LineWidth = static_cast<sal_uInt32>(lcl_field(*aFields, "LineWidth"));
+        rValue <<= aLine;
+        return true;
+    }
+    if (auto aNode = aTree.get_child_optional("format"))
+    {
+        auto aFields = aNode->get_child_optional("value");
+        if (!aFields)
+            return false;
+        // Field types exactly as table/ShadowFormat.idl declares them:
+        // Location is the table.ShadowLocation enum, ShadowWidth is short,
+        // IsTransparent is boolean, Color is util::Color.
+        table::ShadowFormat aFormat;
+        aFormat.Location = static_cast<table::ShadowLocation>(lcl_field(*aFields, "Location"));
+        aFormat.ShadowWidth = static_cast<sal_Int16>(lcl_field(*aFields, "ShadowWidth"));
+        aFormat.IsTransparent = [&] {
+            auto aField = aFields->get_child_optional("IsTransparent");
+            if (!aField)
+                return false;
+            const std::string aValue = lcl_scalar(*aField);
+            return aValue == "true" || aValue == "1";
+        }();
+        aFormat.Color = static_cast<sal_uInt32>(lcl_field(*aFields, "Color"));
+        rValue <<= aFormat;
+        return true;
+    }
+    SAL_WARN("kit", "Inspire setCharAttribute: no known value key in the argument JSON");
+    return false;
+}
+
+/// Parse one `.inspire:SetCharAttributes` (batch) array element. The element
+/// carries the same `property` + one-value-key shape the single command's
+/// argument does, so the single-write parser is reused verbatim - the batch
+/// adds only the array around it.
+static bool lcl_inspireBatchElementJSON(const char* pJSON, OUString& rProperty,
+                                        cpo::uno::Any& rValue)
+{
+    return lcl_inspireSetCharAttributeJSON(pJSON, rProperty, rValue);
+}
+
+/// Write a batch of character attributes inside ONE undo list action.
+///
+/// ## Why the batch exists (the "cannot change continuously" report)
+///
+/// The Border card's arrangement presets expand to four property writes
+/// (CharLeftBorder/Right/Top/Bottom), and each arrived as its own
+/// `.inspire:SetCharAttribute` UNO command - so each became its own undo
+/// step. Undoing one visual box change took four Cmd+Z presses (measured in
+/// the 07:47:36 burst of the 2026-10-21 trace), with half-bordered words in
+/// between, and every intermediate step could interleace with other edits.
+/// One `EnterListAction`/`LeaveListAction` pair around the whole array makes
+/// one click one undo step: Cmd+Z removes the whole box at once, and a
+/// second press takes the word back to its previous look.
+void lcl_inspireSetCharAttributesBatch(const char* pArguments,
+                                       LibLODocument_Impl* pDocument, const int nView)
+{
+    OUString aJsonUtf8(pArguments, strlen(pArguments), RTL_TEXTENCODING_UTF8);
+    boost::property_tree::ptree aTree;
+    try
+    {
+        std::istringstream aStream(aJsonUtf8.toUtf8().getStr());
+        boost::property_tree::read_json(aStream, aTree);
+    }
+    catch (const std::exception&)
+    {
+        SAL_WARN("kit", "Inspire batch setCharAttribute: unparseable argument JSON");
+        return;
+    }
+
+    auto aItems = aTree.get_child_optional("items");
+    if (!aItems)
+    {
+        SAL_WARN("kit", "Inspire batch setCharAttribute: no items array");
+        return;
+    }
+
+    SfxViewShell* pViewShell = KitHelper::getViewOfId(nView);
+    // The manager must be the DOCUMENT's. Writer registers its sw::UndoManager
+    // on the SfxObjectShell (docnew.cxx: `mpDocShell->SetUndoManager(&
+    // GetUndoManager())`), NOT on the view shell - SwView never calls
+    // SetUndoManager, so the SfxShell-level accessor on the view returns
+    // nullptr and the grouping below silently degraded to four separate
+    // undo steps (measured in the 08:49 trace of 2026-10-21: one boxed word
+    // needed five Cmd+Z presses). The doc shell's manager IS the one
+    // Writer's own SID_UNDO path drives (basesh.cxx: GetDoc()->
+    // GetUndoManager()), so grouping there composes with real undo.
+    SfxObjectShell* pObjectShell = pViewShell ? pViewShell->GetObjectShell() : nullptr;
+    SfxUndoManager* pUndoManager = pObjectShell ? pObjectShell->GetUndoManager() : nullptr;
+    if (pUndoManager && aItems->size() > 1)
+    {
+        OUString aComment("Border formatting", strlen("Border formatting"), RTL_TEXTENCODING_UTF8);
+        pUndoManager->EnterListAction(aComment, OUString(), 0,
+                                      pViewShell->GetViewShellId());
+    }
+
+    size_t nWritten = 0;
+    for (const auto& rItem : *aItems)
+    {
+        const std::string aElementJson = [&rItem] {
+            std::ostringstream aOut;
+            boost::property_tree::write_json(aOut, rItem.second, false);
+            return aOut.str();
+        }();
+        OUString aProperty;
+        cpo::uno::Any aValue;
+        if (lcl_inspireBatchElementJSON(aElementJson.c_str(), aProperty, aValue)
+            && lcl_setCharAttribute(aProperty, aValue))
+            ++nWritten;
+    }
+
+    if (pUndoManager && aItems->size() > 1)
+        pUndoManager->LeaveListAction();
+
+    tools::JsonWriter aJson;
+    aJson.put("commandName", ".inspire:SetCharAttributes");
+    aJson.put("success", nWritten > 0);
+    aJson.put("written", static_cast<sal_Int64>(nWritten));
+    lcl_reportSaveResult(pDocument, nView, aJson.finishAndGetAsOString());
+}
+
+} // namespace (Inspire direct character attributes)
+} // extern "C++"
+
 static void doc_postUnoCommand(COKitDocument* pThis, const char* pCommand, const char* pArguments, bool bNotifyWhenFinished)
 {
     comphelper::ProfileZone aZone("doc_postUnoCommand");
@@ -5997,6 +6418,45 @@ static void doc_postUnoCommand(COKitDocument* pThis, const char* pCommand, const
 
     LibLODocument_Impl* pDocument = static_cast<LibLODocument_Impl*>(pThis);
 
+    const int nView = KitHelper::getViewId(pDocument->mnDocumentId);
+    SfxViewShell* pViewShell = KitHelper::getViewOfId(nView);
+
+    // Inspire's direct character-attribute write. Intercepted BEFORE
+    // jsonToPropertyValuesVector on purpose: the generic decoder builds
+    // struct arguments through reflection and its field-setter throws
+    // IllegalArgumentException on any type width it does not expect (an
+    // enum field especially - jsonToUnoAny has no enum case at all), which
+    // uncaught on this thread terminates the process (the 2026-10-20
+    // border-shadow SIGABRT). The dedicated parser builds each struct's
+    // fields with exactly their declared types, and a malformed argument
+    // is a rejected write, never a throw.
+    if (aCommand == ".inspire:SetCharAttribute")
+    {
+        if (!pViewShell)
+            return;
+        OUString aProperty;
+        cpo::uno::Any aValue;
+        const bool bWritten
+            = lcl_inspireSetCharAttributeJSON(pArguments, aProperty, aValue)
+              && lcl_setCharAttribute(aProperty, aValue);
+        tools::JsonWriter aJson;
+        aJson.put("commandName", pCommand);
+        aJson.put("success", bWritten);
+        lcl_reportSaveResult(pDocument, nView, aJson.finishAndGetAsOString());
+        return;
+    }
+
+    // The batched write: several properties in one protocol message and one
+    // undo list action, so an arrangement preset (four edge writes) is one
+    // Cmd+Z step rather than four. Same dedicated parser per element; the
+    // undo group is what keeps rapid Border clicking from stranding
+    // half-applied states in the undo stack.
+    if (aCommand == ".inspire:SetCharAttributes")
+    {
+        lcl_inspireSetCharAttributesBatch(pArguments, pDocument, nView);
+        return;
+    }
+
     std::vector<beans::PropertyValue> aPropertyValuesVector(jsonToPropertyValuesVector(pArguments));
 
     if (!vcl::kit::isUnipoll())
@@ -6007,8 +6467,6 @@ static void doc_postUnoCommand(COKitDocument* pThis, const char* pCommand, const
         aPropertyValuesVector.push_back(aSynchronMode);
     }
 
-    const int nView = KitHelper::getViewId(pDocument->mnDocumentId);
-    SfxViewShell* pViewShell = KitHelper::getViewOfId(nView);
     if (!pViewShell)
     {
         if (aCommand == ".uno:Save")
@@ -7708,6 +8166,10 @@ static char* doc_getCommandValues(COKitDocument* pThis, const char* pCommand)
     if (aCommand == ".uno:ReadOnly")
     {
         return getDocReadOnly(pThis);
+    }
+    else if (aCommand == ".inspire:GetCharAttributes")
+    {
+        return lcl_getCharAttributes();
     }
     else if (aCommand == ".uno:ExternalLinksDisabled")
     {

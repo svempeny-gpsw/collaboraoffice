@@ -124,8 +124,16 @@ struct TileData
             _offsets.push_back(_deltas.size());
             if (dataSize > 1)
             {
-                _deltas.resize(oldSize + dataSize - 1);
-                std::memcpy(_deltas.data() + oldSize, data + 1, dataSize - 1);
+                if (data[0] == char(0x89))
+                {
+                    _deltas.resize(oldSize + dataSize);
+                    std::memcpy(_deltas.data() + oldSize, data, dataSize);
+                }
+                else
+                {
+                    _deltas.resize(oldSize + dataSize - 1);
+                    std::memcpy(_deltas.data() + oldSize, data + 1, dataSize - 1);
+                }
             }
         }
 

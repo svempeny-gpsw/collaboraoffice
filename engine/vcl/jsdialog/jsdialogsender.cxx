@@ -86,6 +86,14 @@ OString JSDialogNotifyIdle::generateFullUpdate() const
     if (!m_aContentWindow || !m_aNotifierWindow)
         return OString();
 
+    // Belt-and-braces for the disposal guard in Invoke(): a held dialog's
+    // VclPtr stays non-null while its VCL state is already gone, and
+    // DumpAsPropertyTree runs GetText() over freed memory (crash: OUString
+    // copy at a small offset). Skip the dump - there is nothing to report for
+    // a window that is being torn down.
+    if (m_aContentWindow->isDisposed() || m_aNotifierWindow->isDisposed())
+        return OString();
+
     tools::JsonWriter aJsonWriter;
 
     m_aContentWindow->DumpAsPropertyTree(aJsonWriter);
@@ -242,6 +250,16 @@ OString JSDialogNotifyIdle::generateMenuMessage(const VclPtr<PopupMenu>& pMenu,
 
 void JSDialogNotifyIdle::Invoke()
 {
+    // Shutdown safety: if the content window is disposed the ref-counted VclPtr
+    // is still live but walking it reads freed memory - a raw fault that escapes
+    // Invoke's css::uno::Exception catch and ends in Desktop::Exception /
+    // SalAbort. Bail before generating any message for a dialog that is already
+    // being torn down. Reached when the app holds CharacterPropertiesDialog open
+    // invisibly and its idle fires during engine shutdown. See
+    // character-attributes-direct-cpp-plan.md.
+    if (m_aContentWindow && m_aContentWindow->isDisposed())
+        return;
+
     std::deque<JSDialogMessageInfo> aMessageQueue;
     {
         std::scoped_lock aGuard(m_aQueueMutex);
