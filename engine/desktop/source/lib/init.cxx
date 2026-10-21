@@ -6108,6 +6108,17 @@ static char* lcl_getCharAttributes()
         lcl_putCharValue<bool>(aJson, "shadowed", xProps->getPropertyValue(u"CharShadowed"_ustr));
         lcl_putCharValue<sal_Int16>(aJson, "transparence", xProps->getPropertyValue(u"CharTransparence"_ustr));
 
+        // The three text decorations as FontLineStyle / FontStrikeout enum
+        // ordinals - the same numbers the dialog's listbox entry ids carry
+        // (chardlg.cxx fills each entry with the enum value as its id), so
+        // the sidebar's menus can name entries and write the id without a
+        // position-enum table. CharKerning arrives in 1/100 mm (the Writer
+        // map carries CONVERT_TWIPS, so PutValue converts back to twips).
+        lcl_putCharValue<sal_Int16>(aJson, "overline", xProps->getPropertyValue(u"CharOverline"_ustr));
+        lcl_putCharValue<sal_Int16>(aJson, "underline", xProps->getPropertyValue(u"CharUnderline"_ustr));
+        lcl_putCharValue<sal_Int16>(aJson, "strikeout", xProps->getPropertyValue(u"CharStrikeout"_ustr));
+        lcl_putCharValue<bool>(aJson, "contoured", xProps->getPropertyValue(u"CharContoured"_ustr));
+
         for (const auto& rNamed :
              { std::pair<const char*, const char*>{ "leftBorder", "CharLeftBorder" },
                { "rightBorder", "CharRightBorder" },
@@ -6190,6 +6201,8 @@ static bool lcl_setCharAttribute(const OUString& rPropertyName, const cpo::uno::
 ///      "bool":{"type":"boolean","value":"true"}}
 ///     {"property":{"type":"string","value":"CharBorderDistance"},
 ///      "long":{"type":"long","value":"80"}}
+///     {"property":{...,"value":"CharUnderline"},
+///      "short":{"type":"short","value":"1"}}
 ///     {"property":{...,"value":"CharLeftBorder"},
 ///      "border":{"type":"com.sun.star.table.BorderLine2","value":{
 ///          "Color":"0","InnerLineWidth":"0","OuterLineWidth":"18",
@@ -6262,6 +6275,17 @@ static bool lcl_inspireSetCharAttributeJSON(const char* pJSON, OUString& rProper
     if (auto aNode = aTree.get_child_optional("long"))
     {
         rValue <<= static_cast<sal_Int32>(lcl_intArg(*aNode));
+        return true;
+    }
+    if (auto aNode = aTree.get_child_optional("short"))
+    {
+        // A sal_Int16 Any, for the two-byte properties (CharUnderline,
+        // CharOverline, CharStrikeout, CharKerning): UNO's property setter
+        // checks the Any's exact type against the property's declared type,
+        // and a sal_Int32 Any against a short property is rejected rather
+        // than narrowed - the write would silently no-op in the same way a
+        // struct write through the reflection decoder did.
+        rValue <<= static_cast<sal_Int16>(lcl_intArg(*aNode));
         return true;
     }
     if (auto aNode = aTree.get_child_optional("border"))
