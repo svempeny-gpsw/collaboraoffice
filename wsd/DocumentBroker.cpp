@@ -1975,6 +1975,7 @@ const std::vector<std::string>& getUploadableXcuPaths()
         "/org.openoffice.Office.Writer/Content/Display/GraphicObject",
         "/org.openoffice.Office.Writer/Content/Display/ShowBoundaries",
         "/org.openoffice.Office.Writer/Content/NonprintingCharacter",
+        "/org.openoffice.Office.Writer/Revision",
 
         "/org.openoffice.Office.Common/BulletsNumbering",
     };

@@ -5814,6 +5814,7 @@ static void updateConfig(const OUString& rConfigPath)
                     u"/org.openoffice.Office.Writer/Content/Display/GraphicObject"_ustr,
                     u"/org.openoffice.Office.Writer/Content/Display/ShowBoundaries"_ustr,
                     u"/org.openoffice.Office.Writer/Content/NonprintingCharacter"_ustr,
+                    u"/org.openoffice.Office.Writer/Revision"_ustr,
                     u"/org.openoffice.Office.Common/BulletsNumbering"_ustr
                 };
                 xUpdate->insertModificationXcuFile(xcustat.getFileURL(), aAllowedSubset, {});
