@@ -3219,3 +3219,128 @@ CPPUNIT_TEST_FIXTURE(SdUiImpressTest, testMultiSelectionPointEditToggle)
 CPPUNIT_PLUGIN_IMPLEMENT();
 
 /* vim:set shiftwidth=4 softtabstop=4 expandtab: */
+
+CPPUNIT_TEST_FIXTURE(SdUiImpressTest, testDocumentStructureInsertSlideWithLayout)
+{
+    // A slide can be created with a real Impress layout, the engine reports each
+    // object's placeholder role, an unknown layout refuses the insert instead of
+    // making a default page, and all of it survives save and reload.
+    createSdImpressDoc();
+
+    auto pImpressDocument = dynamic_cast<SdXImpressDocument*>(mxComponent.get());
+    CPPUNIT_ASSERT(pImpressDocument);
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(1), pImpressDocument->getDrawPages()->getCount());
+
+    static constexpr OUString aJson = uR"json(
+{ "Transforms": { "SlideCommands": [
+    {"JumpToSlide": 0},
+    {"InsertMasterSlide": {"MasterIndex": 0, "Layout": "AUTOLAYOUT_TITLE"}},
+    {"SetText.0": "Bees"},
+    {"SetText.1": "A first look"},
+    {"InsertMasterSlide": {"MasterIndex": 0, "Layout": "AUTOLAYOUT_TITLE_2CONTENT"}},
+    {"SetText.0": "Hives and nests"},
+    {"SetText.1": "Hives are kept"},
+    {"SetText.2": "Nests are found"}
+]}}
+)json"_ustr;
+    dispatchCommand(mxComponent, u".uno:TransformDocumentStructure"_ustr,
+                    { comphelper::makePropertyValue(u"DataJson"_ustr, aJson) });
+    CPPUNIT_ASSERT_EQUAL(sal_Int32(3), pImpressDocument->getDrawPages()->getCount());
+
+    auto extractRoles = [this]() -> OString {
+        auto pDoc = dynamic_cast<SdXImpressDocument*>(mxComponent.get());
+        CPPUNIT_ASSERT(pDoc);
+        tools::JsonWriter aWriter;
+        pDoc->getCommandValues(aWriter,
+                               ".uno:ExtractDocumentStructure?filter=slides&roles=true");
+        return aWriter.finishAndGetAsOString();
+    };
+
+    OString aRoles = extractRoles();
+    // Each page reports the layout it was made with.
+    CPPUNIT_ASSERT(aRoles.indexOf("\"LayoutName\": \"AUTOLAYOUT_TITLE\"") >= 0);
+    CPPUNIT_ASSERT(aRoles.indexOf("\"LayoutName\": \"AUTOLAYOUT_TITLE_2CONTENT\"") >= 0);
+    // The roles come from the engine's own presentation objects.
+    CPPUNIT_ASSERT(aRoles.indexOf("\"Role\": \"Title\"") >= 0);
+    CPPUNIT_ASSERT(aRoles.indexOf("\"Role\": \"Subtitle\"") >= 0);
+    CPPUNIT_ASSERT(aRoles.indexOf("\"Role\": \"Body\"") >= 0);
+    // The text landed in the page the insert moved to.
+    CPPUNIT_ASSERT(aRoles.indexOf("Hives and nests") >= 0);
+    CPPUNIT_ASSERT(aRoles.indexOf("Nests are found") >= 0);
+
+    // An unsupported layout refuses the insert rather than making some page.
+    sal_Int32 nBefore = pImpressDocument->getDrawPages()->getCount();
+    static constexpr OUString aBad = uR"json(
+{ "Transforms": { "SlideCommands": [
+    {"JumpToSlide": 0},
+    {"InsertMasterSlide": {"MasterIndex": 0, "Layout": "AUTOLAYOUT_NOT_A_LAYOUT"}}
+]}}
+)json"_ustr;
+    dispatchCommand(mxComponent, u".uno:TransformDocumentStructure"_ustr,
+                    { comphelper::makePropertyValue(u"DataJson"_ustr, aBad) });
+    CPPUNIT_ASSERT_EQUAL(nBefore, pImpressDocument->getDrawPages()->getCount());
+
+    // Nothing above depended on a live UI, and neither does the round-trip.
+    saveAndReload(TestFilter::ODP);
+    OString aReloaded = extractRoles();
+    CPPUNIT_ASSERT(aReloaded.indexOf("\"LayoutName\": \"AUTOLAYOUT_TITLE\"") >= 0);
+    CPPUNIT_ASSERT(aReloaded.indexOf("\"LayoutName\": \"AUTOLAYOUT_TITLE_2CONTENT\"") >= 0);
+    CPPUNIT_ASSERT(aReloaded.indexOf("\"Role\": \"Subtitle\"") >= 0);
+    CPPUNIT_ASSERT(aReloaded.indexOf("\"Role\": \"Body\"") >= 0);
+    CPPUNIT_ASSERT(aReloaded.indexOf("Hives and nests") >= 0);
+}
+
+CPPUNIT_TEST_FIXTURE(SdUiImpressTest, testDocumentStructureRolesSkipOrdinaryShapes)
+{
+    // An ordinary shape is not a placeholder and must never be labelled as one.
+    createSdImpressDoc();
+
+    auto pImpressDocument = dynamic_cast<SdXImpressDocument*>(mxComponent.get());
+    CPPUNIT_ASSERT(pImpressDocument);
+    sd::ViewShell* pViewShell = pImpressDocument->GetDocShell()->GetViewShell();
+    SdPage* pPage = pViewShell->GetActualPage();
+
+    auto countRoles = [this]() -> sal_Int32 {
+        auto pDoc = dynamic_cast<SdXImpressDocument*>(mxComponent.get());
+        tools::JsonWriter aWriter;
+        pDoc->getCommandValues(aWriter,
+                               ".uno:ExtractDocumentStructure?filter=slides&roles=true");
+        const OString aJson = aWriter.finishAndGetAsOString();
+        sal_Int32 nCount = 0;
+        sal_Int32 nIndex = 0;
+        while ((nIndex = aJson.indexOf("\"Role\":", nIndex)) >= 0)
+        {
+            ++nCount;
+            nIndex += 7;
+        }
+        return nCount;
+    };
+
+    const sal_Int32 nPlaceholders = countRoles();
+    CPPUNIT_ASSERT(nPlaceholders > 0);
+
+    rtl::Reference<SdrRectObj> pRect = new SdrRectObj(
+        pViewShell->GetView()->getSdrModelFromSdrView(),
+        tools::Rectangle(1000, 1000, 5000, 5000));
+    pPage->NbcInsertObject(pRect.get());
+
+    CPPUNIT_ASSERT_EQUAL(nPlaceholders, countRoles());
+}
+
+CPPUNIT_TEST_FIXTURE(SdUiImpressTest, testDocumentStructureSlideCapabilities)
+{
+    // The handshake a client reads before sending a layout-bearing insert.
+    createSdImpressDoc();
+    auto pImpressDocument = dynamic_cast<SdXImpressDocument*>(mxComponent.get());
+    CPPUNIT_ASSERT(pImpressDocument);
+
+    tools::JsonWriter aWriter;
+    // LibreOfficeKit's getCommandValues asks supportsCommand before forwarding,
+    // so the handshake is unreachable without this.
+    CPPUNIT_ASSERT(pImpressDocument->supportsCommand(u"GetSlideCapabilities"));
+    pImpressDocument->getCommandValues(aWriter, ".uno:GetSlideCapabilities");
+    const OString aJson = aWriter.finishAndGetAsOString();
+    CPPUNIT_ASSERT(aJson.indexOf("\"layoutInsert\": true") >= 0);
+    CPPUNIT_ASSERT(aJson.indexOf("\"roles\": true") >= 0);
+    CPPUNIT_ASSERT(aJson.indexOf("\"commandName\": \".uno:GetSlideCapabilities\"") >= 0);
+}

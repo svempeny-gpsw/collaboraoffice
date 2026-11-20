@@ -28,6 +28,8 @@
 #include <sfx2/sfxsids.hrc>
 #include <sfx2/viewsh.hxx>
 #include <com/sun/star/frame/XDispatch.hpp>
+#include <comphelper/kit.hxx>
+#include <vcl/jsdialog/executor.hxx>
 
 using namespace css;
 
@@ -40,6 +42,38 @@ void Sidebar::ShowDeck(std::u16string_view rsDeckId, SfxViewFrame* pViewFrame, b
 
     SfxChildWindow* pSidebarChildWindow = pViewFrame->GetChildWindow(SID_SIDEBAR);
     bool bInitiallyVisible = pSidebarChildWindow && pSidebarChildWindow->IsVisible();
+
+    if (comphelper::COKit::isActive())
+    {
+        // A deck command is a client's request to show that deck, not a toggle
+        // button: it has to work after the sidebar was closed, too. The kit
+        // forces bToggle for child window commands, so asking for the deck
+        // that is already on screen closes the sidebar - and the plain
+        // ShowChildWindow() path below then finds no controller to switch,
+        // which leaves every later ask unanswered. (That is how the Animate
+        // tab lost its deck: one redundant PropertyDeck ask closed the
+        // sidebar, and the animation asks that followed had nothing to act
+        // on.) Setup() creates the child window again, switches the deck and
+        // answers for this frame's view shell.
+        SidebarController* pController = SidebarController::GetSidebarControllerForFrame(
+            pViewFrame->GetFrame().GetFrameInterface());
+        if (bToggle && bInitiallyVisible && pController && pController->IsDeckVisible(rsDeckId))
+        {
+            // Keep the toggle for a client that presses the deck button that
+            // is already showing: that is how it closes the sidebar.
+            const util::URL aURL(Tools::GetURL(u".uno:Sidebar"_ustr));
+            css::uno::Reference<frame::XDispatch> xDispatch(
+                Tools::GetDispatch(pViewFrame->GetFrame().GetFrameInterface(), aURL));
+            if (xDispatch.is())
+                xDispatch->dispatch(aURL, cpo::uno::Sequence<beans::PropertyValue>());
+        }
+        else
+        {
+            Sidebar::SetupForFrame(rsDeckId, pViewFrame);
+        }
+        return;
+    }
+
     if (!bInitiallyVisible)
         pViewFrame->ShowChildWindow(SID_SIDEBAR);
 
@@ -129,6 +163,11 @@ bool Sidebar::Setup(std::u16string_view sidebarDeckId)
 {
     SfxViewShell* pViewShell = SfxViewShell::Current();
     SfxViewFrame* pViewFrame = pViewShell ? &pViewShell->GetViewFrame() : nullptr;
+    return SetupForFrame(sidebarDeckId, pViewFrame);
+}
+
+bool Sidebar::SetupForFrame(std::u16string_view sidebarDeckId, SfxViewFrame* pViewFrame)
+{
     if (pViewFrame)
     {
         if (!pViewFrame->GetChildWindow(SID_SIDEBAR))
@@ -163,6 +202,16 @@ bool Sidebar::Setup(std::u16string_view sidebarDeckId)
         }
 
         pDockingWin->SyncUpdate();
+
+        // Setup() is the one path that can be entered while the sidebar has no
+        // deck to switch (a request for the deck already on screen makes
+        // SwitchToDeck() a no-op), so answer with the deck as laid out rather
+        // than rely on the switch having sent it. Addressed to this frame's
+        // view shell: Deck::KitSendSidebarFullUpdate() uses
+        // SfxViewShell::Current(), which in a process with more than one
+        // document can be the other one.
+        if (comphelper::COKit::isActive())
+            jsdialog::SendSidebarForView(reinterpret_cast<sal_uInt64>(pViewFrame->GetViewShell()));
         return true;
     }
     else

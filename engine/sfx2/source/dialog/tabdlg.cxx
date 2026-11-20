@@ -849,7 +849,16 @@ void SfxTabDialogController::PageCreated
 void SfxTabDialogController::SavePosAndId()
 {
     // save settings (screen position and current page)
-    SvtViewOptions aDlgOpt(EViewType::TabDialog, m_xDialog->get_help_id());
+    const OUString sHelpId = m_xDialog->get_help_id();
+
+    // An empty help id means the dialog's VCL window has already been disposed
+    // (the document was unloaded while the dialog was open). The tab control is
+    // disposed with it, so reading the current page here would dereference the
+    // freed window - and there is nothing left worth recording anyway.
+    if (sHelpId.isEmpty())
+        return;
+
+    SvtViewOptions aDlgOpt(EViewType::TabDialog, sHelpId);
     aDlgOpt.SetPageID(m_xTabCtrl->get_current_page_ident());
 }
 

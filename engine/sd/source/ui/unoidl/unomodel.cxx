@@ -1695,6 +1695,40 @@ std::optional<OutlinerParaObject> getTextParagraphSnapshot(const SdrTextObj* pTe
     return *pStored;
 }
 
+namespace
+{
+/// The presentation-object role of an object, in the words the protocol uses.
+/// `NONE` is not a placeholder and is never reported, so an ordinary shape or
+/// text box cannot be mistaken for one. The engine is the only source of this:
+/// callers must not infer a role from order, text or position.
+OUString lcl_PresObjKindToRole(PresObjKind eKind)
+{
+    switch (eKind)
+    {
+        case PresObjKind::Title:       return u"Title"_ustr;
+        case PresObjKind::Text:        return u"Subtitle"_ustr;
+        case PresObjKind::Outline:     return u"Body"_ustr;
+        case PresObjKind::Graphic:     return u"Graphic"_ustr;
+        case PresObjKind::Object:      return u"Object"_ustr;
+        case PresObjKind::Chart:       return u"Chart"_ustr;
+        case PresObjKind::Table:       return u"Table"_ustr;
+        case PresObjKind::Media:       return u"Media"_ustr;
+        case PresObjKind::Header:      return u"Header"_ustr;
+        case PresObjKind::Footer:      return u"Footer"_ustr;
+        case PresObjKind::DateTime:    return u"DateTime"_ustr;
+        case PresObjKind::SlideNumber: return u"SlideNumber"_ustr;
+        case PresObjKind::OrgChart:    return u"OrgChart"_ustr;
+        case PresObjKind::Page:        return u"Page"_ustr;
+        case PresObjKind::Notes:       return u"Notes"_ustr;
+        case PresObjKind::Handout:     return u"Handout"_ustr;
+        case PresObjKind::PagePreview: return u"PagePreview"_ustr;
+        case PresObjKind::Calc:        return u"Calc"_ustr;
+        case PresObjKind::NONE:        break;
+    }
+    return OUString();
+}
+}
+
 void GetDocStructureSlides(::tools::JsonWriter& rJsonWriter, const SdXImpressDocument* pDoc,
                            const std::map<OUString, OUString>& rArguments)
 {
@@ -1708,6 +1742,14 @@ void GetDocStructureSlides(::tools::JsonWriter& rJsonWriter, const SdXImpressDoc
 
     sal_uInt16 nPageCount = pDoc->GetDoc()->GetSdPageCount(PageKind::Standard);
     sal_uInt16 nMasterPageCount = pDoc->GetDoc()->GetMasterSdPageCount(PageKind::Standard);
+
+    // Roles are opt-in, so a caller that does not ask for them gets exactly the
+    // reply it always did - an engine without this change ignores the argument
+    // and the field simply never appears.
+    const bool bWithRoles = [&rArguments] {
+        auto aIt = rArguments.find(u"roles"_ustr);
+        return aIt != rArguments.end() && aIt->second == "true";
+    }();
 
     rJsonWriter.put("SlideCount", nPageCount);
     rJsonWriter.put("MasterSlideCount", nMasterPageCount);
@@ -1762,6 +1804,13 @@ void GetDocStructureSlides(::tools::JsonWriter& rJsonWriter, const SdXImpressDoc
                 {
                     auto aObjectNode = rJsonWriter.startNode("Objects " + std::to_string(nOId));
                     SdrObject* pSdrObj = pPageStandard->GetObj(nOId);
+                    if (bWithRoles)
+                    {
+                        const PresObjKind eKind = pPageStandard->GetPresObjKind(pSdrObj);
+                        const OUString aRole = lcl_PresObjKindToRole(eKind);
+                        if (!aRole.isEmpty())
+                            rJsonWriter.put("Role", aRole);
+                    }
                     SdrTextObj* pSdrTxtObj = DynCastSdrTextObj(pSdrObj);
                     if (pSdrTxtObj && pSdrTxtObj->HasText())
                     {
@@ -2592,9 +2641,12 @@ private:
 
 bool SdXImpressDocument::supportsCommand(std::u16string_view rCommand)
 {
+    // GetSlideCapabilities is read through LibreOfficeKit's getCommandValues,
+    // which asks this first; without the name here the handshake died as
+    // "Unknown command" before the model's answer was ever asked for.
     if (rCommand == u"VectorPrimitives" || rCommand == u"VectorRenderingGraphics"
         || rCommand == u"VectorRenderingFont" || rCommand == u"ExtractDocumentStructure"
-        || rCommand == u"GetDesignTemplates")
+        || rCommand == u"GetDesignTemplates" || rCommand == u"GetSlideCapabilities")
         return true;
     return false;
 }
@@ -2669,6 +2721,19 @@ void SdXImpressDocument::getCommandValues(::tools::JsonWriter& rJsonWriter,
             GetDocStructureSlidesText(rJsonWriter, this);
         else
             GetDocStructureSlides(rJsonWriter, this, aMap);
+    }
+    else if (o3tl::starts_with(rCommand, ".uno:GetSlideCapabilities"))
+    {
+        // A small, explicit handshake. A client asks this before it sends any
+        // layout-bearing insert, instead of parsing versions: `layoutInsert`
+        // says the engine accepts a Layout on InsertMasterSlide, `roles` says
+        // the structure read can report placeholder roles. Both are facts about
+        // this build, answered from the code that implements them.
+        rJsonWriter.put("commandName", ".uno:GetSlideCapabilities");
+        auto aValues = rJsonWriter.startNode("commandValues");
+        rJsonWriter.put("layoutInsert", true);
+        rJsonWriter.put("roles", true);
+        rJsonWriter.put("layoutNames", true);
     }
     else if (o3tl::starts_with(rCommand, ".uno:GetDesignTemplates"))
     {

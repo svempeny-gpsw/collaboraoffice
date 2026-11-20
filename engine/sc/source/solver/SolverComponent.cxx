@@ -22,6 +22,7 @@
 
 #include <com/sun/star/container/XIndexAccess.hpp>
 #include <com/sun/star/sheet/XSpreadsheetDocument.hpp>
+#include <com/sun/star/sheet/XCalculatable.hpp>
 #include <com/sun/star/sheet/XSpreadsheet.hpp>
 #include <com/sun/star/table/CellAddress.hpp>
 
@@ -29,6 +30,8 @@
 #include <comphelper/servicehelper.hxx>
 
 #include <unotools/resmgr.hxx>
+
+#include <sal/log.hxx>
 
 #include <docuno.hxx>
 #include <document.hxx>
@@ -64,9 +67,19 @@ namespace
 void SolverComponent::SetValue(const table::CellAddress& rPosition, double fValue)
 {
     if (mpDocument)
+    {
         mpDocument->SetValue(ScAddress(SCCOL(rPosition.Column),
                                        SCROW(rPosition.Row),
                                        SCTAB(rPosition.Sheet)), fValue);
+        // The objective and constraints are formulas that depend on the variable
+        // cells. Read them back after recalculating, otherwise every probe sees
+        // stale cached values and the model has no coefficients.
+        uno::Reference<sheet::XCalculatable> xCalc(mxDoc, uno::UNO_QUERY);
+        if (xCalc.is())
+            xCalc->calculate();
+        else
+            mpDocument->CalcAll();
+    }
 }
 
 double SolverComponent::GetValue(const table::CellAddress& rPosition)

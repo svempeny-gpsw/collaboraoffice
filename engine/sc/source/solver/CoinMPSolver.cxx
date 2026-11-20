@@ -185,8 +185,8 @@ void SAL_CALL CoinMPSolver::solve()
             maStatus = ScResId( RID_ERROR_INFEASIBLE );
         else if (aSolveResult.nStatus == 2)
             maStatus = ScResId( RID_ERROR_UNBOUNDED );
-        // TODO: detect timeout condition and report as RID_ERROR_TIMEOUT
-        // (currently reported as infeasible)
+        else if (aSolveResult.nStatus == 3)
+            maStatus = ScResId( RID_ERROR_TIMEOUT );
     }
 }
 

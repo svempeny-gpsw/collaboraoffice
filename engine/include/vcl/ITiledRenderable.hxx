@@ -436,6 +436,24 @@ public:
     {
     }
 
+    /// Applies an inspector command that has no UNO slot, returning whether
+    /// this document kind handled it.
+    ///
+    /// The write half of `getCommandValues` above. Some inspector surfaces edit
+    /// state that is only reachable through a module's own C++ classes - Writer's
+    /// footnote block, for one, whose UNO interface (`text.XFootnotesSettingsSupplier`)
+    /// is declared in offapi and implemented nowhere. The kit cannot call those
+    /// classes itself: `desktop` does not link `sw`. So the module that owns them
+    /// implements both halves here, and the kit forwards the command.
+    ///
+    /// The command carries its own arguments as query parameters
+    /// (`.inspire:SetFootnoteSettings?kind=footnote&property=StartAt&value=3`),
+    /// the same shape `getCommandValues` already parses - no JSON body, no
+    /// `Any` boxing, no property-name lookup.
+    ///
+    /// Default: not handled, and the caller keeps whatever path it had.
+    virtual bool postInspireCommand(std::string_view /*rCommand*/) { return false; }
+
     /**
      * Returns an opaque string reflecting the render state of a component
      * eg. 'PD' - P for non-printing-characters, D for dark-mode.

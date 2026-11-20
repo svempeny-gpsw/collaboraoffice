@@ -66,6 +66,11 @@
 #include <com/sun/star/sheet/XLabelRanges.hpp>
 #include <com/sun/star/sheet/XSelectedSheetsSupplier.hpp>
 #include <com/sun/star/sheet/XUnnamedDatabaseRanges.hpp>
+#include <com/sun/star/sheet/XSolver.hpp>
+#include <com/sun/star/sheet/XSolverDescription.hpp>
+#include <com/sun/star/sheet/SolverConstraint.hpp>
+#include <com/sun/star/sheet/SolverConstraintOperator.hpp>
+#include <com/sun/star/table/CellAddress.hpp>
 #include <com/sun/star/i18n/XForbiddenCharacters.hpp>
 #include <com/sun/star/script/XLibraryContainer.hpp>
 #include <com/sun/star/lang/XInitialization.hpp>
@@ -106,7 +111,13 @@
 #include <funcdesc.hxx>
 #include <formulagroup.hxx>
 #include <simpleformulacalc.hxx>
+#include <formulacell.hxx>
+#include <tools/JsonPath.hxx>
+#include <rtl/math.hxx>
 #include <tools/urlobj.hxx>
+#include <solverutil.hxx>
+#include <algorithm>
+#include <chrono>
 #include <gridwin.hxx>
 #include <hints.hxx>
 #include <inputhdl.hxx>
@@ -1430,7 +1441,13 @@ OString ScModelObj::getViewRenderState(const SfxViewShell* pViewShell)
 bool ScModelObj::supportsCommand(std::u16string_view rCommand)
 {
     return rCommand == u"FormulaDepChain" || rCommand == u"CalcFunctionList"
-           || rCommand == u"EvaluateFormula" || rCommand == u"ExtractDocumentStructure";
+           || rCommand == u"EvaluateFormula" || rCommand == u"ExtractDocumentStructure"
+           // The agent range read and the solver outcome read: both are
+           // handled in getCommandValues below, and without the entry here
+           // doc_getCommandValues answered every one of them with
+           // "Unknown command, no values returned" - nil on the wire, so the
+           // host's function chips went dark over any selection.
+           || rCommand == u"GetRange" || rCommand == u"GetSolverResult";
 }
 
 void ScModelObj::getCommandValues(tools::JsonWriter& rJsonWriter, std::string_view rCommand)
@@ -1668,6 +1685,774 @@ void ScModelObj::getCommandValues(tools::JsonWriter& rJsonWriter, std::string_vi
                         "range=\"A1:D100\".");
         rJsonWriter.put("text", aText);
     }
+    else if (aCommand.startsWith(".inspire:GetSolverResult"))
+    {
+        writeSolverOutcome(rJsonWriter);
+    }
+    else if (aCommand.startsWith(".inspire:GetRange"))
+    {
+        // Calc range read for agents. Mirrors the ExtractDocumentStructure
+        // arm above: parse an optional ?range= (and ?sheet=) param, defaulting
+        // to the active sheet's used area, then walk the cell model and emit one
+        // JSON object per cell. Values come back as numbers and strings; formula
+        // cells additionally carry their formula text and their (cached) result.
+        rJsonWriter.put("commandName", ".inspire:GetRange");
+
+        if (!pDocShell)
+            return;
+
+        const std::map<OUString, OUString> aArgs
+            = KitHelper::parseCommandParameters(OUString::fromUtf8(aCommand));
+        OUString rangeStr;
+        if (auto it = aArgs.find(u"range"_ustr); it != aArgs.end())
+            rangeStr = it->second;
+        SCTAB nSheet = -1;
+        if (auto it = aArgs.find(u"sheet"_ustr); it != aArgs.end())
+            nSheet = static_cast<SCTAB>(it->second.toInt32());
+
+        ScDocument& rDoc = pDocShell->GetDocument();
+        ScTabViewShell* pViewShell = pDocShell->GetBestViewShell(false);
+        const SCTAB nActiveTab
+            = pViewShell ? pViewShell->GetViewData().GetTabNumber() : SCTAB(0);
+
+        ScRange aRange;
+        aRange.aStart.SetTab(nSheet >= 0 ? nSheet : nActiveTab);
+        aRange.aEnd.SetTab(nSheet >= 0 ? nSheet : nActiveTab);
+        bool bHaveRange = !rangeStr.isEmpty()
+                          && bool(aRange.Parse(rangeStr, rDoc) & ScRefFlags::VALID);
+        if (!bHaveRange)
+        {
+            // No explicit range: read the sheet's used area.
+            SCCOL nEndCol = 0;
+            SCROW nEndRow = 0;
+            rDoc.GetCellArea(aRange.aStart.Tab(), nEndCol, nEndRow);
+            aRange = ScRange(0, 0, aRange.aStart.Tab(), nEndCol, nEndRow, aRange.aStart.Tab());
+        }
+
+        const SCTAB nTab = aRange.aStart.Tab();
+        const SCCOL nStartCol = aRange.aStart.Col();
+        const SCROW nStartRow = aRange.aStart.Row();
+        SCCOL nEndCol = aRange.aEnd.Col();
+        SCROW nEndRow = aRange.aEnd.Row();
+        bool bWalkEmpty = false;
+        if (bHaveRange)
+        {
+            // An explicit rectangle is walked cell by cell below, empty cells
+            // included, one JSON struct each. A clicked whole column or row is
+            // 1,048,576 or 16,384 cells, so the walk built a million structs in
+            // one call: the kit thread the keyboard types on stalled for
+            // seconds (measured 2026-11-19) and the payload outgrew the host's
+            // 5 s command-ack window, so the read came back nil and the app
+            // disabled its function chips over a selection that held numbers.
+            // Empty cells contribute nothing to a values read, so clamping the
+            // walk to the sheet's used area loses nothing it would have
+            // emitted. The reported "range" below stays the requested
+            // rectangle, so a formula the host builds from it still spans
+            // everything the user selected.
+            SCCOL nUsedEndCol = 0;
+            SCROW nUsedEndRow = 0;
+            if (rDoc.GetCellArea(nTab, nUsedEndCol, nUsedEndRow))
+            {
+                if (nUsedEndCol < nStartCol || nUsedEndRow < nStartRow)
+                {
+                    // The selection starts entirely past the used area: it
+                    // holds no cell the walk would describe.
+                    bWalkEmpty = true;
+                }
+                else
+                {
+                    if (nUsedEndCol < nEndCol)
+                        nEndCol = nUsedEndCol;
+                    if (nUsedEndRow < nEndRow)
+                        nEndRow = nUsedEndRow;
+                }
+            }
+            else
+            {
+                // The sheet has no used area at all.
+                bWalkEmpty = true;
+            }
+        }
+
+        rJsonWriter.put("sheet", static_cast<sal_Int64>(nTab));
+        rJsonWriter.put("range", aRange.Format(rDoc, ScRefFlags::VALID));
+
+        auto aCells = rJsonWriter.startArray("cells");
+        for (SCROW nRow = nStartRow; !bWalkEmpty && nRow <= nEndRow; ++nRow)
+        {
+            for (SCCOL nCol = nStartCol; nCol <= nEndCol; ++nCol)
+            {
+                const ScAddress aAddr(nCol, nRow, nTab);
+                auto aCell = rJsonWriter.startStruct();
+                rJsonWriter.put("row", static_cast<sal_Int64>(nRow));
+                rJsonWriter.put("col", static_cast<sal_Int64>(nCol));
+
+                const CellType eType = rDoc.GetCellType(aAddr);
+                switch (eType)
+                {
+                    case CELLTYPE_VALUE:
+                    {
+                        rJsonWriter.put("type", "number");
+                        rJsonWriter.put("value", rDoc.GetValue(aAddr));
+                        break;
+                    }
+                    case CELLTYPE_STRING:
+                    case CELLTYPE_EDIT:
+                    {
+                        rJsonWriter.put("type", "string");
+                        rJsonWriter.put("value", rDoc.GetString(aAddr));
+                        break;
+                    }
+                    case CELLTYPE_FORMULA:
+                    {
+                        // Not const: ScFormulaCell::IsValue() is a non-const
+                        // member (it can trigger a recalc).
+                        ScFormulaCell* pFC = rDoc.GetFormulaCell(aAddr);
+                        if (pFC)
+                        {
+                            rJsonWriter.put("type", "formula");
+                            rJsonWriter.put("formula",
+                                pFC->GetFormula(formula::FormulaGrammar::GRAM_ENGLISH_XL_A1));
+                            if (pFC->IsValue())
+                                rJsonWriter.put("value", rDoc.GetValue(aAddr));
+                            else
+                                rJsonWriter.put("value", rDoc.GetString(aAddr));
+                        }
+                        else
+                        {
+                            rJsonWriter.put("type", "empty");
+                        }
+                        break;
+                    }
+                    case CELLTYPE_NONE:
+                    default:
+                    {
+                        rJsonWriter.put("type", "empty");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+namespace
+{
+// Parse a Calc A1 reference (optionally sheet-qualified) into a range.  An
+// unprefixed reference belongs to the sheet the user is looking at, matching
+// what the solver dialog's own reference parser does.
+bool lcl_parseSolverRange(const OUString& rText, ScDocument& rDoc, SCTAB nActiveTab,
+                          ScRange& rRange)
+{
+    rRange = ScRange();
+    rRange.aStart.SetTab(nActiveTab);
+    rRange.aEnd.SetTab(nActiveTab);
+    ScAddress::Details aDetails(rDoc.GetAddressConvention(), 0, 0);
+    ScRefFlags nFlags = rRange.ParseAny(rText, rDoc, aDetails);
+    if (!(nFlags & ScRefFlags::VALID))
+        return false;
+    if ((nFlags & ScRefFlags::TAB_3D) == ScRefFlags::ZERO)
+        rRange.aStart.SetTab(nActiveTab);
+    if ((nFlags & ScRefFlags::TAB2_3D) == ScRefFlags::ZERO)
+        rRange.aEnd.SetTab(rRange.aStart.Tab());
+    rRange.PutInOrder();
+    return true;
+}
+
+OUString lcl_solverCellName(const ScAddress& rAddr, const ScDocument& rDoc)
+{
+    return rAddr.Format(ScRefFlags::VALID | ScRefFlags::TAB_3D, &rDoc);
+}
+
+// Constraint values may be literal numbers or references.  Accept a plain
+// decimal number here regardless of the document locale, then fall back to a
+// cell reference.
+bool lcl_parseSolverNumber(const OUString& rText, double& rValue)
+{
+    if (rText.isEmpty())
+        return false;
+    sal_Int32 nParsed = 0;
+    rtl_math_ConversionStatus eStatus = rtl_math_ConversionStatus_OutOfRange;
+    rValue = rtl::math::stringToDouble(rText, '.', ',', &eStatus, &nParsed);
+    return eStatus == rtl_math_ConversionStatus_Ok && nParsed == rText.getLength();
+}
+}
+
+bool ScModelObj::solveFromCommand(std::string_view rCommand)
+{
+    maSolverOutcome = SolverOutcome();
+
+    auto aFail = [this](const OUString& rStatus, const OUString& rMessage) {
+        maSolverOutcome.mbSuccess = false;
+        maSolverOutcome.maStatus = rStatus;
+        maSolverOutcome.maMessage = rMessage;
+        return true;
+    };
+
+    if (!pDocShell)
+        return aFail(u"error"_ustr, u"The solver is only available in spreadsheets."_ustr);
+
+    const std::map<OUString, OUString> aArgs
+        = KitHelper::parseCommandParameters(OUString::fromUtf8(rCommand));
+    auto itPayload = aArgs.find(u"payload"_ustr);
+    if (itPayload == aArgs.end() || itPayload->second.isEmpty())
+        return aFail(u"invalidRequest"_ustr, u"The solver request is empty."_ustr);
+
+    const OString aPayload = OUStringToOString(itPayload->second, RTL_TEXTENCODING_UTF8);
+    std::optional<tools::JsonPath> oJson
+        = tools::JsonPath::parse(std::string_view(aPayload.getStr(), aPayload.getLength()));
+    if (!oJson)
+        return aFail(u"invalidRequest"_ustr, u"The solver request is not valid JSON."_ustr);
+
+    maSolverOutcome.maRequestId = OStringToOUString(
+        oJson->getString("requestId").value_or(OString()), RTL_TEXTENCODING_UTF8);
+
+    ScDocument& rDoc = pDocShell->GetDocument();
+    ScTabViewShell* pViewShell = pDocShell->GetBestViewShell(false);
+    const SCTAB nActiveTab = pViewShell ? pViewShell->GetViewData().GetTabNumber() : SCTAB(0);
+
+    // ---- Objective -------------------------------------------------------
+    const OUString aObjective = OStringToOUString(
+        oJson->getString("objective").value_or(OString()), RTL_TEXTENCODING_UTF8);
+    if (aObjective.isEmpty())
+        return aFail(u"invalidRequest"_ustr, u"Choose an objective cell."_ustr);
+
+    ScRange aObjectiveRange;
+    if (!lcl_parseSolverRange(aObjective, rDoc, nActiveTab, aObjectiveRange)
+        || !(aObjectiveRange.aStart == aObjectiveRange.aEnd))
+        return aFail(u"invalidRequest"_ustr,
+                     u"The objective must be a single cell: " + aObjective);
+
+    const ScAddress aObjectiveAddr = aObjectiveRange.aStart;
+    const CellType eObjectiveType = rDoc.GetCellType(aObjectiveAddr);
+    if (eObjectiveType == CELLTYPE_NONE || eObjectiveType == CELLTYPE_STRING
+        || eObjectiveType == CELLTYPE_EDIT)
+        return aFail(u"invalidRequest"_ustr,
+                     u"The objective cell must contain a formula or a number."_ustr);
+
+    const OString aGoal = oJson->getString("goal").value_or(OString("max"));
+    const bool bValueGoal = aGoal == "value";
+    if (aGoal != "max" && aGoal != "min" && !bValueGoal)
+        return aFail(u"invalidRequest"_ustr, u"Unknown optimisation goal."_ustr);
+
+    double fTarget = 0.0;
+    if (bValueGoal)
+    {
+        auto oTarget = oJson->getDouble("target");
+        if (!oTarget)
+            return aFail(u"invalidRequest"_ustr, u"Enter the target value to reach."_ustr);
+        fTarget = *oTarget;
+    }
+
+    // ---- Variable cells --------------------------------------------------
+    const size_t nVariableSpecs = oJson->getSize("variables").value_or(0);
+    if (nVariableSpecs == 0)
+        return aFail(u"invalidRequest"_ustr, u"Choose at least one variable cell."_ustr);
+
+    std::vector<table::CellAddress> aVariableCells;
+    std::vector<ScAddress> aVariableAddrs;
+    std::vector<double> aOldValues;
+
+    for (size_t i = 0; i < nVariableSpecs; ++i)
+    {
+        const std::string aPath = "variables/" + std::to_string(i);
+        const OUString aSpec = OStringToOUString(
+            oJson->getString(aPath).value_or(OString()), RTL_TEXTENCODING_UTF8);
+        if (aSpec.isEmpty())
+            return aFail(u"invalidRequest"_ustr, u"Empty variable cell reference."_ustr);
+
+        ScRange aRange;
+        if (!lcl_parseSolverRange(aSpec, rDoc, nActiveTab, aRange))
+            return aFail(u"invalidRequest"_ustr, u"Invalid variable cell or range: " + aSpec);
+
+        for (SCTAB nTab = aRange.aStart.Tab(); nTab <= aRange.aEnd.Tab(); ++nTab)
+        {
+            if (rDoc.IsTabProtected(nTab))
+                return aFail(u"invalidRequest"_ustr,
+                             u"The sheet with the variable cells is protected."_ustr);
+            for (SCROW nRow = aRange.aStart.Row(); nRow <= aRange.aEnd.Row(); ++nRow)
+            {
+                for (SCCOL nCol = aRange.aStart.Col(); nCol <= aRange.aEnd.Col(); ++nCol)
+                {
+                    const ScAddress aAddr(nCol, nRow, nTab);
+                    if (aAddr == aObjectiveAddr)
+                        return aFail(u"invalidRequest"_ustr,
+                                     u"The objective cell cannot also be a variable cell."_ustr);
+                    if (rDoc.GetCellType(aAddr) != CELLTYPE_VALUE)
+                        return aFail(
+                            u"invalidRequest"_ustr,
+                            u"Variable cell " + lcl_solverCellName(aAddr, rDoc)
+                                + u" must contain a number. Formula cells and empty cells cannot "
+                                  u"be variables."_ustr);
+                    if (std::find(aVariableAddrs.begin(), aVariableAddrs.end(), aAddr)
+                        != aVariableAddrs.end())
+                        return aFail(u"invalidRequest"_ustr,
+                                     u"Variable cell " + lcl_solverCellName(aAddr, rDoc)
+                                         + u" is listed more than once."_ustr);
+
+                    aVariableCells.emplace_back(static_cast<sal_Int32>(nTab),
+                                                static_cast<sal_Int32>(nCol),
+                                                static_cast<sal_Int32>(nRow));
+                    aVariableAddrs.push_back(aAddr);
+                    aOldValues.push_back(rDoc.GetValue(aAddr));
+                }
+            }
+        }
+    }
+
+    // ---- Constraints -----------------------------------------------------
+    std::vector<sheet::SolverConstraint> aConstraints;
+    bool bHasIntegerConstraint = false;
+    const size_t nConstraintSpecs = oJson->getSize("constraints").value_or(0);
+
+    for (size_t i = 0; i < nConstraintSpecs; ++i)
+    {
+        const std::string aBase = "constraints/" + std::to_string(i);
+        const OUString aLeft = OStringToOUString(
+            oJson->getString(aBase + "/left").value_or(OString()), RTL_TEXTENCODING_UTF8);
+        const OString aOp = oJson->getString(aBase + "/op").value_or(OString());
+
+        if (aLeft.isEmpty())
+            return aFail(u"invalidRequest"_ustr, u"A constraint has no cell reference."_ustr);
+        if (aOp.isEmpty())
+            return aFail(u"invalidRequest"_ustr, u"A constraint has no relation."_ustr);
+
+        sheet::SolverConstraintOperator eOp;
+        bool bNeedsRight = true;
+        bool bIsInteger = false;
+        if (aOp == "<=" || aOp == "le")
+            eOp = sheet::SolverConstraintOperator_LESS_EQUAL;
+        else if (aOp == ">=" || aOp == "ge")
+            eOp = sheet::SolverConstraintOperator_GREATER_EQUAL;
+        else if (aOp == "=" || aOp == "eq")
+            eOp = sheet::SolverConstraintOperator_EQUAL;
+        else if (aOp == "int" || aOp == "integer")
+        {
+            eOp = sheet::SolverConstraintOperator_INTEGER;
+            bNeedsRight = false;
+            bIsInteger = true;
+        }
+        else if (aOp == "bin" || aOp == "binary")
+        {
+            eOp = sheet::SolverConstraintOperator_BINARY;
+            bNeedsRight = false;
+            bIsInteger = true;
+        }
+        else
+            return aFail(u"invalidRequest"_ustr,
+                         u"Unknown constraint relation: " + OStringToOUString(aOp, RTL_TEXTENCODING_UTF8));
+
+        ScRange aLeftRange;
+        if (!lcl_parseSolverRange(aLeft, rDoc, nActiveTab, aLeftRange))
+            return aFail(u"invalidRequest"_ustr, u"Invalid constraint cell or range: " + aLeft);
+
+        bool bRightIsNumber = false;
+        bool bRightIsRange = false;
+        double fRight = 0.0;
+        ScRange aRightRange;
+        if (bNeedsRight)
+        {
+            if (auto oRight = oJson->getDouble(aBase + "/right"))
+            {
+                bRightIsNumber = true;
+                fRight = *oRight;
+            }
+            else
+            {
+                const OUString aRight = OStringToOUString(
+                    oJson->getString(aBase + "/right").value_or(OString()),
+                    RTL_TEXTENCODING_UTF8);
+                if (aRight.isEmpty())
+                    return aFail(u"invalidRequest"_ustr,
+                                 u"Constraint " + aLeft + u" has no value."_ustr);
+                if (lcl_parseSolverNumber(aRight, fRight))
+                    bRightIsNumber = true;
+                else if (lcl_parseSolverRange(aRight, rDoc, nActiveTab, aRightRange))
+                    bRightIsRange = true;
+                else
+                    return aFail(u"invalidRequest"_ustr,
+                                 u"Constraint value is not a number or cell: " + aRight);
+            }
+        }
+
+        const SCCOL nWidth
+            = static_cast<SCCOL>(aLeftRange.aEnd.Col() - aLeftRange.aStart.Col() + 1);
+        const SCROW nHeight
+            = static_cast<SCROW>(aLeftRange.aEnd.Row() - aLeftRange.aStart.Row() + 1);
+        if (bRightIsRange)
+        {
+            const SCCOL nRightWidth
+                = static_cast<SCCOL>(aRightRange.aEnd.Col() - aRightRange.aStart.Col() + 1);
+            const SCROW nRightHeight
+                = static_cast<SCROW>(aRightRange.aEnd.Row() - aRightRange.aStart.Row() + 1);
+            if (!((nRightWidth == 1 && nRightHeight == 1)
+                  || (nRightWidth == nWidth && nRightHeight == nHeight)))
+                return aFail(u"invalidRequest"_ustr,
+                             u"The constraint value range must be one cell or match the "
+                             u"constrained range."_ustr);
+        }
+
+        for (SCTAB nTab = aLeftRange.aStart.Tab(); nTab <= aLeftRange.aEnd.Tab(); ++nTab)
+        {
+            for (SCROW nRow = aLeftRange.aStart.Row(); nRow <= aLeftRange.aEnd.Row(); ++nRow)
+            {
+                for (SCCOL nCol = aLeftRange.aStart.Col(); nCol <= aLeftRange.aEnd.Col();
+                     ++nCol)
+                {
+                    const ScAddress aLeftAddr(nCol, nRow, nTab);
+                    if (bIsInteger)
+                    {
+                        bHasIntegerConstraint = true;
+                        if (std::find(aVariableAddrs.begin(), aVariableAddrs.end(), aLeftAddr)
+                            == aVariableAddrs.end())
+                            return aFail(u"invalidRequest"_ustr,
+                                         u"Integer and binary constraints must refer to a "
+                                         u"variable cell: "
+                                             + lcl_solverCellName(aLeftAddr, rDoc));
+                    }
+
+                    sheet::SolverConstraint aConstraint;
+                    aConstraint.Left = table::CellAddress(
+                        static_cast<sal_Int32>(nTab), static_cast<sal_Int32>(nCol),
+                        static_cast<sal_Int32>(nRow));
+                    aConstraint.Operator = eOp;
+                    if (bNeedsRight)
+                    {
+                        if (bRightIsNumber)
+                            aConstraint.Right <<= fRight;
+                        else
+                        {
+                            const bool bSingleRight = aRightRange.aStart == aRightRange.aEnd;
+                            const SCCOL nRightCol = bSingleRight
+                                ? aRightRange.aStart.Col()
+                                : static_cast<SCCOL>(aRightRange.aStart.Col()
+                                                     + (nCol - aLeftRange.aStart.Col()));
+                            const SCROW nRightRow = bSingleRight
+                                ? aRightRange.aStart.Row()
+                                : static_cast<SCROW>(aRightRange.aStart.Row()
+                                                     + (nRow - aLeftRange.aStart.Row()));
+                            aConstraint.Right <<= table::CellAddress(
+                                static_cast<sal_Int32>(aRightRange.aStart.Tab()),
+                                static_cast<sal_Int32>(nRightCol),
+                                static_cast<sal_Int32>(nRightRow));
+                        }
+                    }
+                    aConstraints.push_back(aConstraint);
+                }
+            }
+        }
+    }
+
+    if (bValueGoal)
+    {
+        sheet::SolverConstraint aTarget;
+        aTarget.Left = table::CellAddress(static_cast<sal_Int32>(aObjectiveAddr.Tab()),
+                                          static_cast<sal_Int32>(aObjectiveAddr.Col()),
+                                          static_cast<sal_Int32>(aObjectiveAddr.Row()));
+        aTarget.Operator = sheet::SolverConstraintOperator_EQUAL;
+        aTarget.Right <<= fTarget;
+        aConstraints.push_back(aTarget);
+    }
+
+    // ---- Engine ----------------------------------------------------------
+    OString aEngine = oJson->getString("engine").value_or(OString("CoinMP"));
+    if (aEngine == "simplex" || aEngine == "Simplex" || aEngine == "LP")
+        aEngine = OString("CoinMP");
+    if (aEngine != "CoinMP" && aEngine != "SLP" && aEngine != "Swarm")
+        return aFail(u"invalidRequest"_ustr,
+                     u"Unknown solver method: "
+                         + OStringToOUString(aEngine, RTL_TEXTENCODING_UTF8));
+    if (bHasIntegerConstraint && aEngine != "CoinMP")
+        return aFail(u"invalidRequest"_ustr,
+                     u"Integer and binary constraints require the Simplex LP method."_ustr);
+
+    sal_Int32 nTimeout = 100;
+    if (auto oTimeout = oJson->getDouble("timeout"))
+    {
+        nTimeout = std::max<sal_Int32>(1, std::min<sal_Int32>(3600,
+                                                             static_cast<sal_Int32>(*oTimeout)));
+    }
+
+    const OUString aImplName = u"com.sun.star.comp.Calc."_ustr + OStringToOUString(
+        aEngine, RTL_TEXTENCODING_UTF8) + u"Solver"_ustr;
+    uno::Reference<sheet::XSolver> xSolver = ScSolverUtil::GetSolver(aImplName);
+    if (!xSolver.is())
+        return aFail(u"unavailable"_ustr,
+                     u"The "_ustr + OStringToOUString(aEngine, RTL_TEXTENCODING_UTF8)
+                         + u" solver engine is not available in this build."_ustr);
+
+    auto aRestore = [&]() {
+        pDocShell->LockPaint();
+        for (size_t i = 0; i < aVariableAddrs.size(); ++i)
+            rDoc.SetValue(aVariableAddrs[i], aOldValues[i]);
+        rDoc.CalcAll();
+        pDocShell->UnlockPaint();
+        pDocShell->PostPaintGridAll();
+    };
+
+    try
+    {
+        rtl::Reference<ScModelObj> xDocument(this);
+        xSolver->setDocument(xDocument);
+        xSolver->setObjective(table::CellAddress(static_cast<sal_Int32>(aObjectiveAddr.Tab()),
+                                                 static_cast<sal_Int32>(aObjectiveAddr.Col()),
+                                                 static_cast<sal_Int32>(aObjectiveAddr.Row())));
+        xSolver->setVariables(comphelper::containerToSequence(aVariableCells));
+        xSolver->setConstraints(comphelper::containerToSequence(aConstraints));
+        xSolver->setMaximize(aGoal == "max");
+
+        uno::Reference<beans::XPropertySet> xProps(xSolver, uno::UNO_QUERY);
+        if (xProps.is())
+        {
+            try
+            {
+                xProps->setPropertyValue(u"Timeout"_ustr, cpo::uno::Any(nTimeout));
+            }
+            catch (const uno::Exception&)
+            {
+                // Not every engine exposes Timeout; the solve still runs.
+            }
+        }
+    }
+    catch (const uno::Exception& e)
+    {
+        aRestore();
+        return aFail(u"error"_ustr, e.Message);
+    }
+
+    const auto aStart = std::chrono::steady_clock::now();
+    bool bSuccess = false;
+    cpo::uno::Sequence<double> aSolution;
+    double fResultValue = 0.0;
+    try
+    {
+        xSolver->solve();
+        bSuccess = xSolver->getSuccess();
+        if (bSuccess)
+        {
+            aSolution = xSolver->getSolution();
+            fResultValue = xSolver->getResultValue();
+        }
+    }
+    catch (const uno::Exception& e)
+    {
+        aRestore();
+        return aFail(u"error"_ustr, e.Message);
+    }
+    const auto aEnd = std::chrono::steady_clock::now();
+    maSolverOutcome.mnElapsedMs
+        = std::chrono::duration_cast<std::chrono::milliseconds>(aEnd - aStart).count();
+
+    if (bSuccess && aSolution.getLength() != static_cast<sal_Int32>(aVariableCells.size()))
+    {
+        aRestore();
+        return aFail(u"error"_ustr,
+                     u"The solver returned an unexpected number of variable values."_ustr);
+    }
+
+    OUString aStatusText;
+    uno::Reference<sheet::XSolverDescription> xDescription(xSolver, uno::UNO_QUERY);
+    if (xDescription.is())
+        aStatusText = xDescription->getStatusDescription();
+
+    // The engines write their trial values straight into the document.  Put the
+    // originals back first so the success path's undo action records the state
+    // the user actually started from, and so a failed solve leaves no trace.
+    pDocShell->LockPaint();
+    for (size_t i = 0; i < aVariableAddrs.size(); ++i)
+        rDoc.SetValue(aVariableAddrs[i], aOldValues[i]);
+
+    if (bSuccess)
+    {
+        ScDocFunc& rFunc = pDocShell->GetDocFunc();
+        SfxUndoManager* pUndoMgr = pDocShell->GetUndoManager();
+        ViewShellId nViewShellId(-1);
+        if (pViewShell)
+            nViewShellId = pViewShell->GetViewShellId();
+        if (pUndoMgr)
+            pUndoMgr->EnterListAction(u"Solver"_ustr, u"Solver"_ustr, 0, nViewShellId);
+        for (size_t i = 0; i < aVariableAddrs.size(); ++i)
+            rFunc.SetValueCell(aVariableAddrs[i], aSolution[i], /*bInteraction*/ false);
+        if (pUndoMgr)
+            pUndoMgr->LeaveListAction();
+    }
+
+    rDoc.CalcAll();
+    pDocShell->UnlockPaint();
+    pDocShell->PostPaintGridAll();
+
+    maSolverOutcome.mbSuccess = bSuccess;
+    maSolverOutcome.maStatus = bSuccess ? u"ok"_ustr : u"noSolution"_ustr;
+    maSolverOutcome.maMessage = bSuccess
+                                    ? u"Solution found."_ustr
+                                    : (aStatusText.isEmpty()
+                                           ? u"The solver did not find a solution."_ustr
+                                           : aStatusText);
+    maSolverOutcome.maEngine = OStringToOUString(aEngine, RTL_TEXTENCODING_UTF8);
+    maSolverOutcome.maObjective = lcl_solverCellName(aObjectiveAddr, rDoc);
+    maSolverOutcome.mfObjectiveValue
+        = bSuccess ? fResultValue : rDoc.GetValue(aObjectiveAddr);
+    maSolverOutcome.maObjectiveText = rDoc.GetString(aObjectiveAddr);
+
+    for (size_t i = 0; i < aVariableAddrs.size(); ++i)
+    {
+        maSolverOutcome.maVariableRefs.push_back(lcl_solverCellName(aVariableAddrs[i], rDoc));
+        maSolverOutcome.maVariableOldValues.push_back(aOldValues[i]);
+        maSolverOutcome.maVariableValues.push_back(bSuccess ? aSolution[i] : aOldValues[i]);
+    }
+
+    return true;
+}
+
+void ScModelObj::writeSolverOutcome(tools::JsonWriter& rJsonWriter) const
+{
+    rJsonWriter.put("commandName", ".inspire:Solve");
+    rJsonWriter.put("requestId", maSolverOutcome.maRequestId);
+    rJsonWriter.put("success", maSolverOutcome.mbSuccess);
+    rJsonWriter.put("status", maSolverOutcome.maStatus);
+    rJsonWriter.put("message", maSolverOutcome.maMessage);
+    rJsonWriter.put("objective", maSolverOutcome.maObjective);
+    rJsonWriter.put("objectiveValue", maSolverOutcome.mfObjectiveValue);
+    rJsonWriter.put("objectiveText", maSolverOutcome.maObjectiveText);
+    rJsonWriter.put("engine", maSolverOutcome.maEngine);
+    rJsonWriter.put("elapsedMs", maSolverOutcome.mnElapsedMs);
+
+    auto aVariables = rJsonWriter.startArray("variables");
+    for (size_t i = 0; i < maSolverOutcome.maVariableRefs.size(); ++i)
+    {
+        auto aVariable = rJsonWriter.startStruct();
+        rJsonWriter.put("ref", maSolverOutcome.maVariableRefs[i]);
+        rJsonWriter.put("value", maSolverOutcome.maVariableValues[i]);
+        rJsonWriter.put("oldValue", maSolverOutcome.maVariableOldValues[i]);
+    }
+}
+
+bool ScModelObj::postInspireCommand(std::string_view rCommand)
+{
+    // Only the Calc write routes are owned here. Anything else falls through to
+    // the base (no-op) implementation, exactly like SwXTextDocument's dispatcher.
+    const OString aCommand(rCommand.data(), rCommand.size());
+    if (aCommand.startsWith(".inspire:Solve"))
+        return solveFromCommand(rCommand);
+    if (!aCommand.startsWith(".inspire:SetRange"))
+        return false;
+
+    if (!pDocShell)
+    {
+        return false;
+    }
+
+    const std::map<OUString, OUString> aArgs
+        = KitHelper::parseCommandParameters(OUString::fromUtf8(rCommand));
+
+    OUString rangeStr;
+    if (auto it = aArgs.find(u"range"_ustr); it != aArgs.end())
+        rangeStr = it->second;
+    OUString valuesStr;
+    if (auto it = aArgs.find(u"values"_ustr); it != aArgs.end())
+        valuesStr = it->second;
+
+    if (rangeStr.isEmpty() || valuesStr.isEmpty())
+    {
+        return false;
+    }
+
+    ScDocument& rDoc = pDocShell->GetDocument();
+    ScTabViewShell* pViewShell = pDocShell->GetBestViewShell(false);
+    const SCTAB nActiveTab = pViewShell ? pViewShell->GetViewData().GetTabNumber() : SCTAB(0);
+
+    ScRange aRange;
+    aRange.aStart.SetTab(nActiveTab);
+    aRange.aEnd.SetTab(nActiveTab);
+    // ParseAny, not Parse: a one-cell write arrives as a bare address ("A8"),
+    // the shape every one-cell result lands in, and Parse answers it ZERO
+    // because a colon-less string is no range - so every single-cell write was
+    // refused while the same command over a real range went through
+    // (measured 2026-11-19: the sidebar's Sum card computed =SUM(A1:A7) into
+    // A8 and the engine answered success:false on the wire).
+    if (!(aRange.ParseAny(rangeStr, rDoc) & ScRefFlags::VALID))
+    {
+        return false;
+    }
+
+    const SCTAB nTab = aRange.aStart.Tab();
+    if (rDoc.IsTabProtected(nTab))
+    {
+        return false;
+    }
+
+    const auto oValues = tools::JsonPath::parse(OUStringToOString(valuesStr, RTL_TEXTENCODING_UTF8));
+    if (!oValues)
+    {
+        return false;
+    }
+
+    const size_t nRows = oValues->getSize().value_or(0);
+    if (nRows == 0)
+    {
+        return false;
+    }
+
+    // The whole write is one undoable step so an agent's single tool call maps
+    // to a single undo entry (matches the Writer routes' EnterListAction bracket).
+    ScDocFunc& rFunc = pDocShell->GetDocFunc();
+    SfxUndoManager* pUndoMgr = pDocShell->GetUndoManager();
+    const OUString aUndo = u"Set Range"_ustr;
+    ViewShellId nViewShellId(-1);
+    if (pViewShell)
+        nViewShellId = pViewShell->GetViewShellId();
+    if (pUndoMgr)
+        pUndoMgr->EnterListAction(aUndo, aUndo, 0, nViewShellId);
+
+    for (size_t i = 0; i < nRows; ++i)
+    {
+        const auto oRow = oValues->at(std::to_string(i));
+        if (!oRow)
+            continue;
+        const size_t nCols = oRow->getSize().value_or(0);
+        for (size_t j = 0; j < nCols; ++j)
+        {
+            const auto oCell = oRow->at(std::to_string(j));
+            if (!oCell)
+                continue;
+
+            const SCCOL nCol = aRange.aStart.Col() + static_cast<SCCOL>(j);
+            const SCROW nRow = aRange.aStart.Row() + static_cast<SCROW>(i);
+            if (nCol > MAXCOL || nRow > MAXROW)
+                continue;
+            const ScAddress aAddr(nCol, nRow, nTab);
+
+            // Numeric literal -> numeric cell. String -> text, or a formula when
+            // it starts with '='. (A quoted number like "007" is therefore best
+            // written as the formula "=\"007\"" to keep it textual.)
+            if (auto d = oCell->getDouble())
+            {
+                rFunc.SetValueCell(aAddr, *d, /*bRecord*/ true);
+            }
+            else if (auto s = oCell->getString())
+            {
+                OUString aStr = OStringToOUString(*s, RTL_TEXTENCODING_UTF8);
+                if (aStr.startsWith("="))
+                {
+                    rFunc.SetFormulaCell(
+                        aAddr,
+                        new ScFormulaCell(rDoc, aAddr, aStr.copy(1),
+                                          formula::FormulaGrammar::GRAM_ENGLISH_XL_A1),
+                        /*bRecord*/ true);
+                }
+                else
+                {
+                    rFunc.SetStringOrEditCell(aAddr, aStr, /*bRecord*/ true);
+                }
+            }
+            // null / empty entry: leave the existing cell unchanged.
+        }
+    }
+
+    if (pUndoMgr)
+        pUndoMgr->LeaveListAction();
+
+    return true;
 }
 
 void ScModelObj::initializeForTiledRendering(const cpo::uno::Sequence<css::beans::PropertyValue>& rArguments)

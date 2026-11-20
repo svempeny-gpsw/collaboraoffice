@@ -894,6 +894,14 @@ void DrawViewShell::FuTransformDocumentStructure(SfxRequest& rReq)
                 pUndoManager->LeaveListAction();
         });
 
+    // The transform edits the model through the same APIs the other commands
+    // in this file use, but nothing below marks the document dirty. Without
+    // this, a deck built by a transform looks unmodified: Save writes nothing,
+    // and a reopen loses the slides. The commands around this one each call
+    // SetModified; this is the same statement, made once for the whole list.
+    if (GetDocSh())
+        GetDocSh()->SetModified();
+
     // Undo for a name or autolayout change. ModifyPageUndoAction snapshots the
     // page state on construction, so call this before applying the change.
     auto addModifyPageUndo = [&](SdPage* pPg, const OUString& rNewName, AutoLayout eNewLayout)
@@ -1019,11 +1027,52 @@ void DrawViewShell::FuTransformDocumentStructure(SfxRequest& rReq)
                                  || aItem3.first == "InsertMasterSlideByName")
                         {
                             int nMasterPageId = 0;
-                            if (aItem3.first == "InsertMasterSlideByName")
+                            // Optional Impress page layout for the new slide. A
+                            // plain int or string value keeps the historical
+                            // behaviour (title and content); an object value may
+                            // carry {"Layout": "AUTOLAYOUT_*"} and, for the ByName
+                            // form, {"Master": "name"} - or {"MasterIndex": n}.
+                            // An unknown layout name refuses the insert rather
+                            // than making a page with some other layout.
+                            AutoLayout eNewLayout = AUTOLAYOUT_TITLE_CONTENT;
+                            bool bLayoutSupported = true;
+                            std::string aSpecifiedMaster;
+                            std::optional<int> oSpecifiedMasterIndex;
+                            const bool bSpecIsObject = !aItem3.second.empty();
+                            if (bSpecIsObject)
+                            {
+                                if (auto itM = aItem3.second.get_optional<std::string>("Master"))
+                                    aSpecifiedMaster = *itM;
+                                if (auto itI
+                                    = aItem3.second.get_optional<int>("MasterIndex"))
+                                    oSpecifiedMasterIndex = *itI;
+                                if (auto itL = aItem3.second.get_optional<std::string>("Layout"))
+                                {
+                                    eNewLayout = SdPage::stringToAutoLayout(
+                                        OStringToOUString(*itL, RTL_TEXTENCODING_UTF8));
+                                    if (eNewLayout == AUTOLAYOUT_END)
+                                    {
+                                        bLayoutSupported = false;
+                                        lcl_LogWarning(
+                                            "FillApi SlideCmd: unsupported layout at: '"
+                                            + aItem3.first + "': " + *itL);
+                                    }
+                                }
+                            }
+
+                            if (!bLayoutSupported)
+                            {
+                                // Nothing is created: the caller reads the deck
+                                // and sees the layout it asked for is absent.
+                            }
+                            else if (aItem3.first == "InsertMasterSlideByName"
+                                     || !aSpecifiedMaster.empty())
                             {
                                 int nMId = 0;
                                 std::string aMPageName
-                                    = aItem3.second.get_value<std::string>();
+                                    = aSpecifiedMaster.empty()
+                                        ? aItem3.second.get_value<std::string>()
+                                        : aSpecifiedMaster;
                                 while (
                                     nMId < nMasterPageCount
                                     && GetDoc()->GetMasterSdPage(nMId, PageKind::Standard)
@@ -1044,11 +1093,22 @@ void DrawViewShell::FuTransformDocumentStructure(SfxRequest& rReq)
                                         + aItem3.first + ": " + aMPageName + "'");
                                 }
                             }
-                            else
+                            else if (oSpecifiedMasterIndex)
+                            {
+                                nMasterPageId = *oSpecifiedMasterIndex;
+                            }
+                            else if (!bSpecIsObject)
                             {
                                 nMasterPageId = aItem3.second.get_value<int>();
                             }
 
+                            if (!bLayoutSupported)
+                            {
+                                // Refused above: no page is made, so the caller's
+                                // read-back shows the layout it asked for missing.
+                            }
+                            else
+                            {
                             if (nMasterPageId >= nMasterPageCount)
                             {
                                 lcl_LogWarning(
@@ -1073,7 +1133,7 @@ void DrawViewShell::FuTransformDocumentStructure(SfxRequest& rReq)
                             // It will move to the next slide.
                             nNextPageId = GetDoc()->CreatePage(
                                 pPage, PageKind::Standard, OUString(), OUString(),
-                                AUTOLAYOUT_TITLE_CONTENT, AUTOLAYOUT_NOTES, true, true,
+                                eNewLayout, AUTOLAYOUT_NOTES, true, true,
                                 pPage->GetPageNum() + 2);
 
                             SdPage* pPageStandard
@@ -1100,6 +1160,7 @@ void DrawViewShell::FuTransformDocumentStructure(SfxRequest& rReq)
                                     SdrUndoFactory::CreateUndoNewPage(*pPageStandard));
                                 mpDrawView->AddUndo(
                                     SdrUndoFactory::CreateUndoNewPage(*pPageNote));
+                            }
                             }
                         }
                         else if (aItem3.first == "ApplyTemplate")
@@ -1377,6 +1438,56 @@ void DrawViewShell::FuTransformDocumentStructure(SfxRequest& rReq)
                                     "FillApi SlideCmd SetText: Object idx >= Object Count. '"
                                     + aItem3.first
                                     + "' (Object Count = " + std::to_string(nObjCount) + ")");
+                            }
+                        }
+                        else if (aItem3.first == "SetNotes")
+                        {
+                            // The notes page's own text object, looked up the
+                            // way the structure read looks it up (the notes
+                            // placeholder first, then the first text object
+                            // holding anything) - so a write lands on the
+                            // object a read would have reported, and the
+                            // undo step covers exactly what SetText covers.
+                            SdPage* pNotesPage
+                                = GetDoc()->GetSdPage(nActPageId, PageKind::Notes);
+                            SdrObject* pNotesObj
+                                = pNotesPage ? pNotesPage->GetPresObj(PresObjKind::Notes)
+                                             : nullptr;
+                            if (!pNotesObj && pNotesPage)
+                            {
+                                for (sal_uInt16 nNote = 0;
+                                     nNote < pNotesPage->GetObjCount(); ++nNote)
+                                {
+                                    SdrObject* pIt = pNotesPage->GetObj(nNote);
+                                    if (pIt && pIt->HasText()
+                                        && (pIt->GetObjIdentifier() == SdrObjKind::Text
+                                            || pIt->GetObjIdentifier()
+                                                == SdrObjKind::TitleText
+                                            || pIt->GetObjIdentifier()
+                                                == SdrObjKind::OutlineText))
+                                    {
+                                        pNotesObj = pIt;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (pNotesObj && pNotesObj->IsSdrTextObj())
+                            {
+                                if (bUndo)
+                                    mpDrawView->AddUndo(
+                                        GetDoc()->GetSdrUndoFactory()
+                                            .CreateUndoObjectSetText(*pNotesObj, 0));
+                                static_cast<SdrTextObj*>(pNotesObj)->SetText(
+                                    OStringToOUString(
+                                        aItem3.second.get_value<std::string>(),
+                                        RTL_TEXTENCODING_UTF8));
+                                pNotesObj->SetEmptyPresObj(false);
+                            }
+                            else
+                            {
+                                lcl_LogWarning(
+                                    "FillApi SlideCmd SetNotes: no notes text object "
+                                    "on slide '" + std::to_string(nActPageId) + "'");
                             }
                         }
                         else if (aItem3.first.starts_with("InsertImage."))

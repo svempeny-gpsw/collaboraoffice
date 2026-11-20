@@ -1154,8 +1154,23 @@ std::map<OUString, OUString> KitHelper::parseCommandParameters(std::u16string_vi
 {
     std::map<OUString, OUString> aMap;
 
-    INetURLObject aParser(rCommand);
-    OUString aArguments = aParser.GetParam();
+    // INetURLObject cannot parse the `.inspire:` pseudo-scheme - the leading
+    // dot is not a legal URI scheme character - so its GetParam() came back
+    // EMPTY for every route, and every caller silently worked against an
+    // empty map: the settings write missed its property/value (reported
+    // success over a no-op, found live 2026-10-24 from the screen recording:
+    // the Format write, the result frame and the re-read all raced, and the
+    // canvas never moved), and kind-qualified routes fell back to the
+    // footnote default (an endnote delete would have removed the last
+    // footnote). Split the query off the raw string instead - the scheme and
+    // path before the '?' is never needed here, and INetURLObject::decode
+    // below keeps the percent-decoding contract.
+    const size_t nQueryPos = rCommand.find(u'?');
+    if (nQueryPos == std::u16string_view::npos)
+        return aMap;    // command carries no parameters at all
+    OUString aArguments(&rCommand[nQueryPos + 1],
+                        static_cast<sal_Int32>(rCommand.size() - nQueryPos - 1));
+
     sal_Int32 nParamIndex = 0;
     do
     {

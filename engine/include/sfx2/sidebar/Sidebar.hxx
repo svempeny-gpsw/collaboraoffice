@@ -63,6 +63,11 @@ public:
         const css::uno::Reference<css::frame::XFrame>& rxFrame);
 
     static bool Setup(std::u16string_view sidebarDeckId = u"");
+
+    /** As above, for a specific frame rather than the current view's: in a
+        process with more than one document SfxViewShell::Current() can be the
+        other one. */
+    static bool SetupForFrame(std::u16string_view sidebarDeckId, SfxViewFrame* pViewFrame);
 };
 
 } // end of namespace sfx2::sidebar

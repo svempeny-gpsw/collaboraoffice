@@ -500,6 +500,12 @@ public:
     /// @see vcl::ITiledRenderable::getCommandValues().
     void getCommandValues(tools::JsonWriter& rJsonWriter, std::string_view rCommand) override;
 
+    /// @see vcl::ITiledRenderable::postInspireCommand().
+    ///
+    /// The write half of the inspector routes whose properties live only in
+    /// sw's C++ classes - today the footnote and endnote blocks.
+    bool postInspireCommand(std::string_view rCommand) override;
+
     /// @see vcl::ITiledRenderable::getViewRenderState().
     OString getViewRenderState(const SfxViewShell* pViewShell = nullptr) override;
 

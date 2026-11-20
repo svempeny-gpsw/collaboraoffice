@@ -1012,6 +1012,18 @@ void SwEditShell::SetFootnoteInfo(const SwFootnoteInfo& rInfo)
     StartAllAction();
     CurrShell aCurr( this );
     GetDoc()->SetFootnoteInfo(rInfo);
+    // The settings move marks around the page (numbering format, the
+    // footnote area's separator text, per-page recollection) - the layout
+    // work inside the doc write marks frames dirty but side effects that
+    // only re-number existing frames produce no paint area of their own.
+    // InvalidateWindows (not AddPaintRect) is what actually repaints: it
+    // routes the full layout area to AddPendingKitInvalidation under LOK,
+    // which emits the invalidatetiles callback the tiled canvas needs;
+    // AddPaintRect only records a paint rect and never calls
+    // GetWin()->Invalidate(), so the tiled canvas keeps rendering the old
+    // settings. The non-LOK branch falls back to GetWin()->Invalidate().
+    if (GetLayout())
+        InvalidateWindows( GetLayout()->getFrameArea() );
     CallChgLnk();
     EndAllAction();
 }
@@ -1026,6 +1038,12 @@ void SwEditShell::SetEndNoteInfo(const SwEndNoteInfo& rInfo)
     StartAllAction();
     CurrShell aCurr( this );
     GetDoc()->SetEndNoteInfo(rInfo);
+    // The paint-rect twin of SetFootnoteInfo above - without it the tiled
+    // canvas keeps the old endnote rendering (numbering style, offset,
+    // prefix/suffix, the page style the areas land on). InvalidateWindows
+    // (not AddPaintRect) is what repaints under LOK; see SetFootnoteInfo.
+    if (GetLayout())
+        InvalidateWindows( GetLayout()->getFrameArea() );
     EndAllAction();
 }
 

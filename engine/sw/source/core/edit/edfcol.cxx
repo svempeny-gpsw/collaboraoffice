@@ -1405,7 +1405,12 @@ SfxWatermarkItem SwEditShell::GetWatermark() const
         bool bHeaderIsOn = false;
         xPageStyle->getPropertyValue(UNO_NAME_HEADER_IS_ON) >>= bHeaderIsOn;
         if (!bHeaderIsOn)
-            return SfxWatermarkItem();
+            // A style with no header cannot carry a watermark - but it must
+            // not *mask* one on another style. This returned the empty item,
+            // so a document whose first used style has no header answered
+            // "no watermark" while the page in front of the user had one
+            // (found while adding the popover's scope row).
+            continue;
 
         uno::Reference<text::XText> xHeaderText;
         xPageStyle->getPropertyValue(UNO_NAME_HEADER_TEXT) >>= xHeaderText;
@@ -1439,6 +1444,52 @@ SfxWatermarkItem SwEditShell::GetWatermark() const
         }
     }
     return SfxWatermarkItem();
+}
+
+void SwEditShell::GetWatermarkPageStyles(sal_Int32& rUsed, sal_Int32& rWithWatermark) const
+{
+    rUsed = 0;
+    rWithWatermark = 0;
+    std::vector<ProgName> aSeen;
+
+    SwDocShell* pDocShell = GetDoc()->GetDocShell();
+    if (!pDocShell)
+        return;
+
+    rtl::Reference<SwXTextDocument> xModel = pDocShell->GetBaseModel();
+    uno::Reference<container::XNameAccess> xStyleFamilies = xModel->getStyleFamilies();
+    uno::Reference<container::XNameAccess> xStyleFamily(
+        xStyleFamilies->getByName(u"PageStyles"_ustr), uno::UNO_QUERY);
+
+    for (const ProgName& rPageStyleName : lcl_getUsedPageStyles(this))
+    {
+        // `lcl_getUsedPageStyles` walks the *pages*, so a ten-page document
+        // that uses one style answers ten times. The popover needs distinct
+        // styles - a count of pages would enable "only this style" on a
+        // document that has nothing to narrow.
+        if (std::find(aSeen.begin(), aSeen.end(), rPageStyleName) != aSeen.end())
+            continue;
+        aSeen.push_back(rPageStyleName);
+
+        ++rUsed;
+        uno::Reference<beans::XPropertySet> xPageStyle(
+            xStyleFamily->getByName(rPageStyleName.toString()), uno::UNO_QUERY);
+
+        bool bHeaderIsOn = false;
+        xPageStyle->getPropertyValue(UNO_NAME_HEADER_IS_ON) >>= bHeaderIsOn;
+        if (!bHeaderIsOn)
+            continue;
+
+        uno::Reference<text::XText> xHeaderText;
+        xPageStyle->getPropertyValue(UNO_NAME_HEADER_TEXT) >>= xHeaderText;
+
+        OUString sWatermark;
+        bool bSuccess = false;
+        if (lcl_getWatermark(xHeaderText, u"com.sun.star.drawing.CustomShape"_ustr,
+                             sWatermark, bSuccess)
+                .is())
+            ++rWithWatermark;
+    }
 }
 
 static void lcl_placeWatermarkInHeader(const SfxWatermarkItem& rWatermark,
@@ -1615,6 +1666,12 @@ static void lcl_placeWatermarkInHeader(const SfxWatermarkItem& rWatermark,
 
 void SwEditShell::SetWatermark(const SfxWatermarkItem& rWatermark)
 {
+    SetWatermark(rWatermark, OUString());
+}
+
+void SwEditShell::SetWatermark(const SfxWatermarkItem& rWatermark,
+                               const OUString& rPageStyleName)
+{
     SwDocShell* pDocShell = GetDoc()->GetDocShell();
     if (!pDocShell)
         return;
@@ -1625,9 +1682,14 @@ void SwEditShell::SetWatermark(const SfxWatermarkItem& rWatermark)
     uno::Reference<container::XNameAccess> xStyleFamily(xStyleFamilies->getByName(u"PageStyles"_ustr), uno::UNO_QUERY);
     const cpo::uno::Sequence<OUString> aStyles = xStyleFamily->getElementNames();
 
-    for (const OUString& rPageStyleName : aStyles)
+    for (const OUString& rStyleName : aStyles)
     {
-        uno::Reference<beans::XPropertySet> xPageStyle(xStyleFamily->getByName(rPageStyleName), uno::UNO_QUERY);
+        // "Only this page style": every other style is left exactly as it is,
+        // including its header - which this loop would otherwise switch on.
+        if (!rPageStyleName.isEmpty() && rStyleName != rPageStyleName)
+            continue;
+
+        uno::Reference<beans::XPropertySet> xPageStyle(xStyleFamily->getByName(rStyleName), uno::UNO_QUERY);
 
         // If the header is off, turn it on.
         bool bHeaderIsOn = false;

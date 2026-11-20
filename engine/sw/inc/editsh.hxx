@@ -372,6 +372,22 @@ public:
     SfxWatermarkItem GetWatermark() const;
     SW_DLLPUBLIC void SetWatermark(const SfxWatermarkItem& rText);
 
+    /// Apply (or remove, when the text is empty) the watermark on **one**
+    /// page style's headers only - the native popover's "Only this page
+    /// style". An empty `rPageStyleName` means every page style, which is
+    /// what the overload above does; the name is a page-style **programmatic**
+    /// name, the form `XNameAccess::getElementNames` on the PageStyles family
+    /// returns (`SwStyleNameMapper::FillProgName` of `SwPageDesc::GetName`).
+    SW_DLLPUBLIC void SetWatermark(const SfxWatermarkItem& rText,
+                                   const OUString& rPageStyleName);
+
+    /// How many page styles the document actually uses, and how many of those
+    /// carry a watermark shape in their header - the popover's Pages row
+    /// needs both to offer "all pages" honestly (a one-style document has no
+    /// meaningful scope choice) and to seed which scope is in force.
+    SW_DLLPUBLIC void GetWatermarkPageStyles(sal_Int32& rUsed,
+                                             sal_Int32& rWithWatermark) const;
+
     /// Sign the paragraph at the cursor.
     void SignParagraph();
 

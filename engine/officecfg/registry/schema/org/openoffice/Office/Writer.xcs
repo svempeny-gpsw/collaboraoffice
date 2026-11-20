@@ -1928,7 +1928,7 @@
                 </info>
               </enumeration>
             </constraints>
-            <value>3</value>
+            <value>0</value>
           </prop>
           <prop oor:name="Color" oor:type="xs:int" oor:nillable="false">
             <!-- UIHints: Tools - Options - Text document - Changes - [Section] Text display -->

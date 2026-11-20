@@ -64,7 +64,11 @@
 #include <memory>
 #include <iostream>
 #include <mutex>
+#include <limits>
+#include <sstream>
+#include <string>
 #include <string_view>
+#include <vector>
 #include <unordered_map>
 
 #include <boost/property_tree/json_parser.hpp>
@@ -113,7 +117,10 @@
 
 #include <com/sun/star/connection/XConnection.hpp>
 #include <com/sun/star/document/MacroExecMode.hpp>
+#include <com/sun/star/beans/Property.hpp>
+#include <com/sun/star/beans/UnknownPropertyException.hpp>
 #include <com/sun/star/beans/XPropertySet.hpp>
+#include <com/sun/star/beans/XPropertySetInfo.hpp>
 #include <com/sun/star/beans/PropertyValue.hpp>
 #include <com/sun/star/container/XNameAccess.hpp>
 #include <com/sun/star/document/XTypeDetection.hpp>
@@ -121,6 +128,13 @@
 #include <com/sun/star/table/BorderLine2.hpp>
 #include <com/sun/star/table/ShadowFormat.hpp>
 #include <com/sun/star/text/XTextViewCursorSupplier.hpp>
+#include <com/sun/star/text/XText.hpp>
+#include <com/sun/star/text/XTextCursor.hpp>
+#include <com/sun/star/text/XParagraphCursor.hpp>
+#include <com/sun/star/text/XLineNumberingProperties.hpp>
+#include <com/sun/star/style/BreakType.hpp>
+#include <com/sun/star/style/TabStop.hpp>
+#include <com/sun/star/style/DropCapFormat.hpp>
 #include <com/sun/star/text/XTextViewCursor.hpp>
 #include <com/sun/star/frame/Desktop.hpp>
 #include <com/sun/star/frame/DispatchResultEvent.hpp>
@@ -6013,14 +6027,31 @@ namespace
 // purpose: the helpers need C++ language linkage (one is a template), which
 // a nested namespace restores.
 
-/// The view cursor's property set, or an empty reference when the document
-/// kind has none (Calc: its controller is not a TextViewCursorSupplier).
-static uno::Reference<beans::XPropertySet> lcl_getViewCursorProps()
+/// The view shell that belongs to pThis's document, resolved by document id.
+///
+/// NOT SfxViewShell::Current(): that is the process-global shell of whichever
+/// view last became current, and with two documents open it answers for the
+/// wrong one. Restored here because the paragraph reads below take the shell as
+/// an argument (the 2026-11 multi-document fix).
+static SfxViewShell* lcl_getDocumentViewShell(COKitDocument* pThis)
+{
+    if (!pThis)
+        return nullptr;
+    LibLODocument_Impl* pDocument = static_cast<LibLODocument_Impl*>(pThis);
+    const int nView = KitHelper::getViewId(pDocument->mnDocumentId);
+    if (nView == -1)
+        return nullptr;
+    return KitHelper::getViewOfId(nView);
+}
+
+/// The view cursor's property set for one view shell, or an empty reference
+/// when the kind has none (Calc: its controller is not a TextViewCursorSupplier).
+static uno::Reference<beans::XPropertySet> lcl_getViewCursorProps(SfxViewShell* pShell)
 {
     uno::Reference<beans::XPropertySet> xProps;
     try
     {
-        SfxViewShell* pViewShell = SfxViewShell::Current();
+        SfxViewShell* pViewShell = pShell;
         if (!pViewShell)
             return xProps;
         uno::Reference<css::frame::XController> xController = pViewShell->GetController();
@@ -6037,6 +6068,325 @@ static uno::Reference<beans::XPropertySet> lcl_getViewCursorProps()
         // Left empty; callers answer with no data rather than an error.
     }
     return xProps;
+}
+
+/// The same read for the front view, kept for the write path that has always
+/// used it (`.inspire:SetCharAttribute`).
+static uno::Reference<beans::XPropertySet> lcl_getViewCursorProps()
+{
+    return lcl_getViewCursorProps(SfxViewShell::Current());
+}
+
+/// Read the current Writer text and position for an agent - the paragraph the
+/// caret sits in, the selected text (if any), and where the caret is within the
+/// paragraph. Cursor acquisition mirrors `lcl_getViewCursorProps`; the text
+/// read uses the same `XText` model the selection machinery already drives.
+///
+/// Returned JSON (single line):
+///   "paragraphText"  - the full text of the paragraph containing the caret
+///   "selectionText"  - the selected text, or "" when the caret is collapsed
+///   "isSelection"    - boolean, true when there is a non-empty selection
+///   "paragraphIndex" - 0-based index of the paragraph within the text object
+///                       holding the caret (the body, a table cell, a frame),
+///                       or -1 when it cannot be determined
+///   "caretOffset"    - 0-based offset of the caret from the paragraph start
+///
+/// A collapsed caret reads its own paragraph; a selection reads the paragraph
+/// the selection starts in plus the selected string, so an agent can say
+/// "replace the selected sentence" without first mutating the user's selection.
+static char* lcl_getText(SfxViewShell* pShell)
+{
+    try
+    {
+        SfxViewShell* pViewShell = pShell;
+        if (!pViewShell)
+            return nullptr;
+        uno::Reference<css::frame::XController> xController = pViewShell->GetController();
+        if (!xController)
+            return nullptr;
+        uno::Reference<css::text::XTextViewCursorSupplier> xSupplier(xController, uno::UNO_QUERY);
+        if (!xSupplier)
+            return nullptr;
+        uno::Reference<css::text::XTextCursor> xCursor(xSupplier->getViewCursor(), uno::UNO_QUERY);
+        if (!xCursor)
+            return nullptr;
+
+        // The selection is the view cursor's range. Empty string means a
+        // collapsed caret, not a missing document.
+        const OUString aSelection = xCursor->getString();
+        const bool bHasSelection = !aSelection.isEmpty();
+
+        uno::Reference<css::text::XText> xText = xCursor->getText();
+        if (!xText)
+            return nullptr;
+
+        // The paragraph containing the caret, read whole. A collapsed cursor
+        // reads as "", so this private cursor is expanded over its own
+        // paragraph; the user's cursor is never moved.
+        uno::Reference<css::text::XTextCursor> xPara
+            = xText->createTextCursorByRange(xCursor->getStart());
+        const uno::Reference<css::text::XParagraphCursor> xParaCursor(xPara, uno::UNO_QUERY);
+        if (!xPara || !xParaCursor)
+            return nullptr;
+        xParaCursor->gotoStartOfParagraph(false);
+        xParaCursor->gotoEndOfParagraph(true);
+        const OUString aParagraph = xPara->getString();
+
+        // Where the caret sits inside the paragraph: the length of the span
+        // from the paragraph start out to the caret.
+        sal_Int32 nCaretOffset = 0;
+        uno::Reference<css::text::XTextCursor> xSpan
+            = xText->createTextCursorByRange(xCursor->getStart());
+        const uno::Reference<css::text::XParagraphCursor> xSpanPara(xSpan, uno::UNO_QUERY);
+        if (xSpanPara && xSpanPara->gotoStartOfParagraph(false))
+        {
+            xSpan->gotoRange(xCursor->getStart(), true);
+            nCaretOffset = xSpan->getString().getLength();
+        }
+
+        // Paragraph index: how many paragraphs precede this one, counted by
+        // walking a private cursor back to the first. Comparing positions was
+        // the obvious way and is not available here - SwXText's
+        // compareRegionStarts is Writer-internal, not part of the XText IDL
+        // interface desktop can see.
+        sal_Int32 nParagraphIndex = -1;
+        uno::Reference<css::text::XTextCursor> xWalk
+            = xText->createTextCursorByRange(xCursor->getStart());
+        const uno::Reference<css::text::XParagraphCursor> xWalkPara(xWalk, uno::UNO_QUERY);
+        if (xWalkPara)
+        {
+            nParagraphIndex = 0;
+            while (xWalkPara->gotoPreviousParagraph(false))
+                ++nParagraphIndex;
+        }
+
+        tools::JsonWriter aJson;
+        aJson.put("paragraphText", aParagraph);
+        aJson.put("selectionText", aSelection);
+        aJson.put("isSelection", bHasSelection);
+        aJson.put("paragraphIndex", static_cast<sal_Int64>(nParagraphIndex));
+        aJson.put("caretOffset", static_cast<sal_Int64>(nCaretOffset));
+        return convertOString(aJson.finishAndGetAsOString());
+    }
+    catch (const uno::Exception&)
+    {
+        // Left empty; callers answer with no data rather than an error.
+    }
+    return nullptr;
+}
+
+/// Emit one property as the app's `{"type","value"}` scalar map. A property the
+/// cursor does not carry is silent, never a zero: the store merges field by
+/// field, so silence keeps the value the last read published.
+static void lcl_putPropBool(tools::JsonWriter& rJson, const char* pName,
+                            const uno::Reference<beans::XPropertySet>& xProps,
+                            const char* pProperty)
+{
+    try
+    {
+        cpo::uno::Any aValue = xProps->getPropertyValue(OUString::fromUtf8(pProperty));
+        bool b = false;
+        if (aValue >>= b)
+        {
+            auto aNode = rJson.startNode(pName);
+            rJson.put("type", "boolean");
+            rJson.put("value", b ? "true" : "false");
+        }
+    }
+    catch (const uno::Exception&)
+    {
+    }
+}
+
+static void lcl_putPropLong(tools::JsonWriter& rJson, const char* pName,
+                            const uno::Reference<beans::XPropertySet>& xProps,
+                            const char* pProperty)
+{
+    try
+    {
+        cpo::uno::Any aValue = xProps->getPropertyValue(OUString::fromUtf8(pProperty));
+        sal_Int32 n = 0;
+        if (aValue >>= n)
+        {
+            auto aNode = rJson.startNode(pName);
+            rJson.put("type", "long");
+            rJson.put("value", OString::number(n));
+            return;
+        }
+        sal_Int16 nShort = 0;
+        if (aValue >>= nShort)
+        {
+            auto aNode = rJson.startNode(pName);
+            rJson.put("type", "short");
+            rJson.put("value", OString::number(nShort));
+            return;
+        }
+        sal_Int8 nByte = 0;
+        if (aValue >>= nByte)
+        {
+            auto aNode = rJson.startNode(pName);
+            rJson.put("type", "byte");
+            rJson.put("value", OString::number(static_cast<sal_Int32>(nByte)));
+        }
+    }
+    catch (const uno::Exception&)
+    {
+    }
+}
+
+static void lcl_putPropString(tools::JsonWriter& rJson, const char* pName,
+                              const uno::Reference<beans::XPropertySet>& xProps,
+                              const char* pProperty)
+{
+    try
+    {
+        cpo::uno::Any aValue = xProps->getPropertyValue(OUString::fromUtf8(pProperty));
+        OUString aText;
+        if (aValue >>= aText)
+        {
+            auto aNode = rJson.startNode(pName);
+            rJson.put("type", "string");
+            rJson.put("value", aText);
+        }
+    }
+    catch (const uno::Exception&)
+    {
+    }
+}
+
+/// `.inspire:GetParaAttributes` - every paragraph attribute the direct route
+/// carries, read off the text view cursor.
+///
+/// Reconstructed: the original implementation was lost with the engine patch.
+/// The property names are the app's `ParagraphAttributeCommand.Prop` table and
+/// the reply keys its `parse(_:)` reads, so the wire contract is exact; the
+/// code that satisfies it is new. REBUILT, not restored.
+static char* lcl_getParaAttributes(SfxViewShell* pShell)
+{
+    uno::Reference<beans::XPropertySet> xProps = lcl_getViewCursorProps(pShell);
+    if (!xProps)
+        return nullptr;
+
+    tools::JsonWriter aJson;
+    lcl_putPropBool(aJson, "contextualSpacing", xProps, "ParaContextMargin");
+    lcl_putPropBool(aJson, "registerTrue", xProps, "ParaRegisterModeActive");
+    lcl_putPropBool(aJson, "autoFirstLineIndent", xProps, "ParaIsAutoFirstLineIndent");
+    lcl_putPropLong(aJson, "breakType", xProps, "BreakType");
+    lcl_putPropBool(aJson, "keepTogether", xProps, "ParaKeepTogether");
+    lcl_putPropBool(aJson, "split", xProps, "ParaSplit");
+    lcl_putPropLong(aJson, "orphans", xProps, "ParaOrphans");
+    lcl_putPropLong(aJson, "widows", xProps, "ParaWidows");
+    lcl_putPropBool(aJson, "hangingPunctuation", xProps, "ParaIsHangingPunctuation");
+    lcl_putPropBool(aJson, "characterDistance", xProps, "ParaIsCharacterDistance");
+    lcl_putPropBool(aJson, "forbiddenRules", xProps, "ParaIsForbiddenRules");
+    lcl_putPropBool(aJson, "hyphenation", xProps, "ParaIsHyphenation");
+    lcl_putPropLong(aJson, "hyphenationMaxLeadingChars", xProps, "ParaHyphenationMaxLeadingChars");
+    lcl_putPropLong(aJson, "hyphenationMaxTrailingChars", xProps, "ParaHyphenationMaxTrailingChars");
+    lcl_putPropLong(aJson, "hyphenationMinWordLength", xProps, "ParaHyphenationMinWordLength");
+    lcl_putPropLong(aJson, "hyphenationMaxHyphens", xProps, "ParaHyphenationMaxHyphens");
+    lcl_putPropLong(aJson, "hyphenationZone", xProps, "ParaHyphenationZone");
+    lcl_putPropBool(aJson, "hyphenationNoCaps", xProps, "ParaHyphenationNoCaps");
+    lcl_putPropBool(aJson, "hyphenationNoLastWord", xProps, "ParaHyphenationNoLastWord");
+    lcl_putPropLong(aJson, "outlineLevel", xProps, "OutlineLevel");
+    lcl_putPropString(aJson, "numberingStyleName", xProps, "NumberingStyleName");
+    lcl_putPropLong(aJson, "numberingLevel", xProps, "NumberingLevel");
+    lcl_putPropLong(aJson, "numberingStartValue", xProps, "NumberingStartValue");
+    lcl_putPropBool(aJson, "numberingRestart", xProps, "ParaIsNumberingRestart");
+    lcl_putPropBool(aJson, "lineNumberCount", xProps, "ParaLineNumberCount");
+    lcl_putPropLong(aJson, "lineNumberStartValue", xProps, "ParaLineNumberStartValue");
+    lcl_putPropBool(aJson, "dropCapWholeWord", xProps, "DropCapWholeWord");
+    lcl_putPropString(aJson, "dropCapCharStyleName", xProps, "DropCapCharStyleName");
+
+    // The two struct arms: field maps, not type/value scalars (the app's
+    // struct readers read raw JSON members).
+    try
+    {
+        cpo::uno::Any aStops = xProps->getPropertyValue(u"ParaTabStops"_ustr);
+        cpo::uno::Sequence<css::style::TabStop> aSequence;
+        if (aStops >>= aSequence)
+        {
+            auto aNode = aJson.startNode("tabStops");
+            aJson.put("type", "tabstops");
+            auto aValue = aJson.startNode("value");
+            sal_Int32 nStop = 0;
+            for (const auto& rStop : aSequence)
+            {
+                const OString aStopName("stop" + OString::number(nStop++));
+                auto aStop = aJson.startNode(aStopName);
+                aJson.put("Position", OString::number(rStop.Position));
+                aJson.put("Alignment",
+                          OString::number(static_cast<sal_Int32>(rStop.Alignment)));
+                aJson.put("DecimalChar", OUString(rStop.DecimalChar));
+                aJson.put("FillChar", OUString(rStop.FillChar));
+            }
+        }
+    }
+    catch (const uno::Exception&)
+    {
+    }
+
+    try
+    {
+        cpo::uno::Any aDropCap = xProps->getPropertyValue(u"DropCapFormat"_ustr);
+        css::style::DropCapFormat aFormat;
+        if (aDropCap >>= aFormat)
+        {
+            auto aNode = aJson.startNode("dropCapFormat");
+            aJson.put("type", "dropcap");
+            auto aValue = aJson.startNode("value");
+            aJson.put("Lines", OString::number(static_cast<sal_Int32>(aFormat.Lines)));
+            aJson.put("Count", OString::number(static_cast<sal_Int32>(aFormat.Count)));
+            aJson.put("Distance", OString::number(static_cast<sal_Int32>(aFormat.Distance)));
+        }
+    }
+    catch (const uno::Exception&)
+    {
+    }
+
+    return convertOString(aJson.finishAndGetAsOString());
+}
+
+/// `.inspire:GetLineNumbering` - the document's `SwLineNumberInfo`, read from
+/// `XLineNumberingProperties` on the model (document-level, not cursor-level).
+///
+/// Reconstructed, like the paragraph read: property names from the app's
+/// `LineNumberingCommand.Prop`, keys from its `parse(_:)`. REBUILT, not restored.
+static char* lcl_getLineNumbering(SfxViewShell* pShell)
+{
+    try
+    {
+        if (!pShell)
+            return nullptr;
+        uno::Reference<css::frame::XController> xController = pShell->GetController();
+        if (!xController)
+            return nullptr;
+        uno::Reference<css::frame::XModel> xModel = xController->getModel();
+        uno::Reference<css::text::XLineNumberingProperties> xLineNumbers(xModel,
+                                                                        uno::UNO_QUERY);
+        if (!xLineNumbers)
+            return nullptr;
+        uno::Reference<beans::XPropertySet> xProps = xLineNumbers->getLineNumberingProperties();
+        if (!xProps)
+            return nullptr;
+
+        tools::JsonWriter aJson;
+        lcl_putPropBool(aJson, "isOn", xProps, "IsOn");
+        lcl_putPropBool(aJson, "countEmptyLines", xProps, "CountEmptyLines");
+        lcl_putPropBool(aJson, "countLinesInFrames", xProps, "CountLinesInFrames");
+        lcl_putPropBool(aJson, "restartAtEachPage", xProps, "RestartAtEachPage");
+        lcl_putPropLong(aJson, "distance", xProps, "Distance");
+        lcl_putPropLong(aJson, "interval", xProps, "Interval");
+        lcl_putPropLong(aJson, "separatorInterval", xProps, "SeparatorInterval");
+        lcl_putPropLong(aJson, "numberPosition", xProps, "NumberPosition");
+        lcl_putPropLong(aJson, "numberingType", xProps, "NumberingType");
+        lcl_putPropString(aJson, "charStyleName", xProps, "CharStyleName");
+        lcl_putPropString(aJson, "separatorText", xProps, "SeparatorText");
+        return convertOString(aJson.finishAndGetAsOString());
+    }
+    catch (const uno::Exception&)
+    {
+    }
+    return nullptr;
 }
 
 /// Emit one scalar the way unoAnyToJson spells scalars ({"type","value"} as
@@ -6089,9 +6439,9 @@ static void lcl_putBorderLine2(tools::JsonWriter& rJson, const char* pName,
 /// per-edge padding distances, and the shadow as a ShadowFormat field map.
 /// A property the document type does not carry is simply absent; the app
 /// keeps its last known value for absent fields.
-static char* lcl_getCharAttributes()
+static char* lcl_getCharAttributes(SfxViewShell* pShell)
 {
-    uno::Reference<beans::XPropertySet> xProps = lcl_getViewCursorProps();
+    uno::Reference<beans::XPropertySet> xProps = lcl_getViewCursorProps(pShell);
     if (!xProps)
         return nullptr;
 
@@ -6423,6 +6773,333 @@ void lcl_inspireSetCharAttributesBatch(const char* pArguments,
     lcl_reportSaveResult(pDocument, nView, aJson.finishAndGetAsOString());
 }
 
+/// Read one typed argument block's `value` as an integer. The app writes every
+/// scalar as a string member, so the cast is textual, exactly as the wire spells
+/// it.
+static sal_Int32 lcl_argInt(const boost::property_tree::ptree& rArgs, const char* pKind)
+{
+    auto aNode = rArgs.get_child_optional(pKind);
+    if (!aNode)
+        return 0;
+    auto aValue = aNode->get_optional<std::string>("value");
+    if (!aValue)
+        return 0;
+    return OString(*aValue).toInt32();
+}
+
+static sal_Int32 lcl_nodeInt(const boost::property_tree::ptree& rFields, const char* pName)
+{
+    auto aValue = rFields.get_optional<std::string>(pName);
+    if (!aValue)
+        return 0;
+    return OString(*aValue).toInt32();
+}
+
+/// One `.inspire:SetParaAttribute` / `.inspire:SetLineNumbering` argument applied
+/// to a property set.
+///
+/// The Any is built to the property's DECLARED UNO type, read from
+/// `XPropertySetInfo`, not to the type the wire names. Three reasons, all
+/// checked in this tree:
+///
+///  * UNO property setters type-check the Any against the declared type and
+///    reject a mismatch *silently*. `ParaHyphenationZone` is declared `long` in
+///    ParagraphProperties.idl but Writer's property map registers it as
+///    sal_Int16 (`sw/source/core/unocore/unomapproperties.hxx`, MID_HYPHEN_ZONE),
+///    and `ParaOrphans`/`ParaWidows` are bytes while the app addresses them with
+///    its `long`/`short` builders.
+///  * An enum and a struct cannot be built by the generic decoder at all
+///    (`jsonToUnoAny` has no case for either), which is why this route exists.
+///  * A value outside the declared type's range must fail the write rather than
+///    be truncated (a 4000 "orphans" is not 64).
+///
+/// REBUILT from the wire contract the app documents (`writeBool` … `writeDropCapFormat`);
+/// the original was lost with the patch.
+static bool lcl_applyTypedProperty(const uno::Reference<beans::XPropertySet>& xProps,
+                                   const boost::property_tree::ptree& rArgs)
+{
+    try
+    {
+        auto aPropertyNode = rArgs.get_child_optional("property");
+        if (!aPropertyNode)
+            return false;
+        auto aName = aPropertyNode->get_optional<std::string>("value");
+        if (!aName)
+            return false;
+        const OUString aProperty = OStringToOUString(*aName, RTL_TEXTENCODING_UTF8);
+
+        uno::Reference<beans::XPropertySetInfo> xInfo = xProps->getPropertySetInfo();
+        if (!xInfo)
+            return false;
+        beans::Property aInfo;
+        try
+        {
+            aInfo = xInfo->getPropertyByName(aProperty);
+        }
+        catch (const beans::UnknownPropertyException&)
+        {
+            SAL_WARN("kit", "Inspire setParaAttribute: unknown property " << aProperty);
+            return false;
+        }
+        const OUString aTypeName = aInfo.Type.getTypeName();
+
+        // Decode the wire once, keeping the kind so the declared type can decide
+        // whether that kind is usable.
+        enum class Kind
+        {
+            None,
+            Bool,
+            Int,
+            String,
+            Enum,
+            TabStops,
+            DropCap
+        };
+        Kind eKind = Kind::None;
+        bool bBool = false;
+        sal_Int64 nInt = 0;
+        OUString aString;
+        std::vector<css::style::TabStop> aStops;
+        css::style::DropCapFormat aDropCap;
+
+        if (rArgs.get_child_optional("bool"))
+        {
+            auto aValue = rArgs.get_child("bool").get_optional<std::string>("value");
+            bBool = aValue && (*aValue == "true" || *aValue == "1");
+            eKind = Kind::Bool;
+        }
+        else if (rArgs.get_child_optional("short") || rArgs.get_child_optional("long")
+                 || rArgs.get_child_optional("byte") || rArgs.get_child_optional("enum"))
+        {
+            const char* pKind = rArgs.get_child_optional("short")   ? "short"
+                                : rArgs.get_child_optional("long")  ? "long"
+                                : rArgs.get_child_optional("byte")  ? "byte"
+                                                                    : "enum";
+            nInt = lcl_argInt(rArgs, pKind);
+            eKind = (*pKind == 'e') ? Kind::Enum : Kind::Int;
+        }
+        else if (rArgs.get_child_optional("string"))
+        {
+            auto aValue = rArgs.get_child("string").get_optional<std::string>("value");
+            aString = OStringToOUString(aValue ? *aValue : std::string(), RTL_TEXTENCODING_UTF8);
+            eKind = Kind::String;
+        }
+        else if (rArgs.get_child_optional("tabstops"))
+        {
+            for (const auto& rStop : rArgs.get_child("tabstops").get_child("value"))
+            {
+                const auto& rFields = rStop.second;
+                css::style::TabStop aStop;
+                aStop.Position = lcl_nodeInt(rFields, "Position");
+                const sal_Int32 nAlign = lcl_nodeInt(rFields, "Alignment");
+                if (nAlign < 0 || nAlign > 4)
+                    return false;
+                aStop.Alignment = static_cast<css::style::TabAlign>(nAlign);
+                auto aDecimal = rFields.get_optional<std::string>("DecimalChar");
+                auto aFill = rFields.get_optional<std::string>("FillChar");
+                const OUString aDecimalChar
+                    = aDecimal ? OStringToOUString(*aDecimal, RTL_TEXTENCODING_UTF8) : OUString();
+                const OUString aFillChar
+                    = aFill ? OStringToOUString(*aFill, RTL_TEXTENCODING_UTF8) : OUString();
+                aStop.DecimalChar = aDecimalChar.isEmpty() ? u'.' : aDecimalChar[0];
+                aStop.FillChar = aFillChar.isEmpty() ? u' ' : aFillChar[0];
+                aStops.push_back(aStop);
+            }
+            eKind = Kind::TabStops;
+        }
+        else if (rArgs.get_child_optional("dropcap"))
+        {
+            const auto& rFields = rArgs.get_child("dropcap").get_child("value");
+            const sal_Int32 nLines = lcl_nodeInt(rFields, "Lines");
+            const sal_Int32 nCount = lcl_nodeInt(rFields, "Count");
+            const sal_Int32 nDistance = lcl_nodeInt(rFields, "Distance");
+            if (nLines < 0 || nLines > 255 || nCount < 0 || nCount > 255 || nDistance < 0
+                || nDistance > 32767)
+                return false;
+            aDropCap.Lines = static_cast<sal_Int8>(nLines);
+            aDropCap.Count = static_cast<sal_Int8>(nCount);
+            aDropCap.Distance = static_cast<sal_Int16>(nDistance);
+            eKind = Kind::DropCap;
+        }
+        if (eKind == Kind::None)
+            return false;
+
+        if (aTypeName == "boolean")
+        {
+            if (eKind != Kind::Bool)
+                return false;
+            xProps->setPropertyValue(aProperty, cpo::uno::Any(bBool));
+            return true;
+        }
+        if (aTypeName == "short")
+        {
+            if (eKind != Kind::Int)
+                return false;
+            if (nInt < std::numeric_limits<sal_Int16>::min()
+                || nInt > std::numeric_limits<sal_Int16>::max())
+                return false;
+            xProps->setPropertyValue(aProperty, cpo::uno::Any(static_cast<sal_Int16>(nInt)));
+            return true;
+        }
+        if (aTypeName == "long")
+        {
+            if (eKind != Kind::Int)
+                return false;
+            if (nInt < std::numeric_limits<sal_Int32>::min()
+                || nInt > std::numeric_limits<sal_Int32>::max())
+                return false;
+            xProps->setPropertyValue(aProperty, cpo::uno::Any(static_cast<sal_Int32>(nInt)));
+            return true;
+        }
+        if (aTypeName == "byte")
+        {
+            if (eKind != Kind::Int)
+                return false;
+            if (nInt < 0 || nInt > 255)
+                return false;
+            xProps->setPropertyValue(aProperty, cpo::uno::Any(static_cast<sal_Int8>(nInt)));
+            return true;
+        }
+        if (aTypeName == "string")
+        {
+            if (eKind != Kind::String)
+                return false;
+            xProps->setPropertyValue(aProperty, cpo::uno::Any(aString));
+            return true;
+        }
+        if (aTypeName == "com.sun.star.style.BreakType")
+        {
+            if (eKind != Kind::Enum || nInt < 0 || nInt > 6)
+                return false;
+            xProps->setPropertyValue(
+                aProperty, cpo::uno::Any(static_cast<css::style::BreakType>(nInt)));
+            return true;
+        }
+        if (aTypeName == "[]com.sun.star.style.TabStop")
+        {
+            if (eKind != Kind::TabStops)
+                return false;
+            // Positions arrive in 1/100 mm: sw's ParaTabStops map entry carries
+            // CONVERT_TWIPS (unomapproperties.hxx, TABSTOPS_MAP_ENTRY) and
+            // SvxTabStopItem::PutValue converts mm100 to its internal twips.
+            xProps->setPropertyValue(
+                aProperty, cpo::uno::Any(cpo::uno::Sequence<css::style::TabStop>(
+                              aStops.data(), static_cast<sal_Int32>(aStops.size()))));
+            return true;
+        }
+        if (aTypeName == "com.sun.star.style.DropCapFormat")
+        {
+            if (eKind != Kind::DropCap)
+                return false;
+            xProps->setPropertyValue(aProperty, cpo::uno::Any(aDropCap));
+            return true;
+        }
+
+        SAL_WARN("kit", "Inspire setParaAttribute: unsupported property type " << aTypeName);
+    }
+    catch (const std::exception&)
+    {
+    }
+    catch (const uno::Exception&)
+    {
+    }
+    return false;
+}
+
+/// `.inspire:SetParaAttribute` (one property) and `.inspire:SetParaAttributes`
+/// (the app's batch) on the caret's paragraph properties.
+///
+/// The batch is ONE undo step, as the character batch already is: the undo
+/// manager is the DOCUMENT's, taken from the view's object shell, because
+/// Writer registers its sw::UndoManager on the SfxObjectShell, never on the
+/// view - the same finding the surviving character-attribute batch records
+/// (`lcl_inspireSetCharAttributesBatch`). The list action is entered before the
+/// first write and left on every exit path, so a malformed element cannot leave
+/// the manager inside an open action.
+static bool lcl_applyParaAttributeWrite(const char* pArguments, SfxViewShell* pShell,
+                                        bool bBatch)
+{
+    uno::Reference<beans::XPropertySet> xProps = lcl_getViewCursorProps(pShell);
+    if (!xProps || !pArguments)
+        return false;
+    boost::property_tree::ptree aTree;
+    try
+    {
+        std::stringstream aStream(pArguments);
+        boost::property_tree::read_json(aStream, aTree);
+    }
+    catch (const std::exception&)
+    {
+        SAL_WARN("kit", "Inspire setParaAttribute: unparseable argument JSON");
+        return false;
+    }
+    if (!bBatch)
+        return lcl_applyTypedProperty(xProps, aTree);
+
+    auto aItems = aTree.get_child_optional("items");
+    if (!aItems)
+    {
+        SAL_WARN("kit", "Inspire setParaAttributes: no items array");
+        return false;
+    }
+
+    sal_Int32 nItems = 0;
+    for (const auto& rItem : *aItems)
+    {
+        (void)rItem;
+        ++nItems;
+    }
+
+    SfxObjectShell* pObjectShell = pShell ? pShell->GetObjectShell() : nullptr;
+    SfxUndoManager* pUndoManager = pObjectShell ? pObjectShell->GetUndoManager() : nullptr;
+    const bool bGroup = pUndoManager && nItems > 1;
+    if (bGroup)
+        pUndoManager->EnterListAction(u"Paragraph formatting"_ustr, OUString(), 0,
+                                      pShell->GetViewShellId());
+
+    bool bWritten = true;
+    for (const auto& rItem : *aItems)
+    {
+        if (!lcl_applyTypedProperty(xProps, rItem.second))
+            bWritten = false;
+    }
+
+    if (bGroup)
+        pUndoManager->LeaveListAction();
+    return bWritten && nItems > 0;
+}
+
+/// `.inspire:SetLineNumbering` - one typed property on the document's
+/// line-numbering property set.
+static bool lcl_applyLineNumberingWrite(const char* pArguments, SfxViewShell* pShell)
+{
+    if (!pShell || !pArguments)
+        return false;
+    try
+    {
+        uno::Reference<css::frame::XController> xController = pShell->GetController();
+        if (!xController)
+            return false;
+        uno::Reference<css::text::XLineNumberingProperties> xLineNumbers(
+            xController->getModel(), uno::UNO_QUERY);
+        if (!xLineNumbers)
+            return false;
+        uno::Reference<beans::XPropertySet> xProps = xLineNumbers->getLineNumberingProperties();
+        if (!xProps)
+            return false;
+        boost::property_tree::ptree aTree;
+        std::stringstream aStream(pArguments);
+        boost::property_tree::read_json(aStream, aTree);
+        return lcl_applyTypedProperty(xProps, aTree);
+    }
+    catch (const std::exception&)
+    {
+    }
+    catch (const uno::Exception&)
+    {
+    }
+    return false;
+}
 } // namespace (Inspire direct character attributes)
 } // extern "C++"
 
@@ -6479,6 +7156,46 @@ static void doc_postUnoCommand(COKitDocument* pThis, const char* pCommand, const
     if (aCommand == ".inspire:SetCharAttributes")
     {
         lcl_inspireSetCharAttributesBatch(pArguments, pDocument, nView);
+        return;
+    }
+
+    // The paragraph and line-numbering writes: intercepted for the same reason
+    // as the character write above (the generic decoder cannot express their
+    // typed arguments). REBUILT.
+    if (aCommand == ".inspire:SetParaAttribute" || aCommand == ".inspire:SetParaAttributes")
+    {
+        const bool bWritten = lcl_applyParaAttributeWrite(
+            pArguments, pViewShell, aCommand == ".inspire:SetParaAttributes");
+        tools::JsonWriter aJson;
+        aJson.put("commandName", pCommand);
+        aJson.put("success", bWritten);
+        lcl_reportSaveResult(pDocument, nView, aJson.finishAndGetAsOString());
+        return;
+    }
+
+    if (aCommand == ".inspire:SetLineNumbering")
+    {
+        const bool bWritten = lcl_applyLineNumberingWrite(pArguments, pViewShell);
+        tools::JsonWriter aJson;
+        aJson.put("commandName", pCommand);
+        aJson.put("success", bWritten);
+        lcl_reportSaveResult(pDocument, nView, aJson.finishAndGetAsOString());
+        return;
+    }
+
+    // Every other `.inspire:` write belongs to sw: the caret insert, the
+    // watermark, the footnote settings and marks, sort and number format.
+    // Forwarding is the whole job here - supportsCommand whitelists `.uno:`
+    // names only, so without this arm the write died as "Unknown command".
+    if (aCommand.startsWith(".inspire:"))
+    {
+        ITiledRenderable* pRenderable = getTiledRenderable(pThis);
+        const bool bApplied
+            = pRenderable && pRenderable->postInspireCommand(std::string_view(pCommand));
+        tools::JsonWriter aJson;
+        aJson.put("commandName", pCommand);
+        aJson.put("success", bApplied);
+        lcl_reportSaveResult(pDocument, nView, aJson.finishAndGetAsOString());
         return;
     }
 
@@ -8156,6 +8873,8 @@ static char* getTrackedChangeAuthors(COKitDocument* pThis)
     return convertOString(aJsonWriter.finishAndGetAsOString());
 }
 
+
+
 static char* doc_getCommandValues(COKitDocument* pThis, const char* pCommand)
 {
     comphelper::ProfileZone aZone("doc_getCommandValues");
@@ -8194,7 +8913,35 @@ static char* doc_getCommandValues(COKitDocument* pThis, const char* pCommand)
     }
     else if (aCommand == ".inspire:GetCharAttributes")
     {
-        return lcl_getCharAttributes();
+        return lcl_getCharAttributes(lcl_getDocumentViewShell(pThis));
+    }
+    else if (aCommand == ".inspire:GetText")
+    {
+        // Writer text/position read for agents: the caret paragraph, the
+        // selection and the caret, never a document export.
+        return lcl_getText(lcl_getDocumentViewShell(pThis));
+    }
+    else if (aCommand == ".inspire:GetParaAttributes")
+    {
+        return lcl_getParaAttributes(lcl_getDocumentViewShell(pThis));
+    }
+    else if (aCommand == ".inspire:GetLineNumbering")
+    {
+        return lcl_getLineNumbering(lcl_getDocumentViewShell(pThis));
+    }
+    else if (aCommand.rfind(".inspire:GetRange", 0) == 0
+             || aCommand.rfind(".inspire:GetSolverResult", 0) == 0)
+    {
+        // The Calc reads that live in ScModelObj::getCommandValues. They
+        // cannot take the supportsCommand dispatch below: INetURLObject
+        // cannot parse the `.inspire:` pseudo-scheme, so GetURLPath came back
+        // empty and the read answered "Unknown command" - nil on the wire,
+        // the host's range context and function chips dark over any
+        // selection (measured 2026-11-19). Forward the whole command string
+        // (query included) exactly like the arms above.
+        tools::JsonWriter aJsonWriter;
+        pDoc->getCommandValues(aJsonWriter, aCommand);
+        return convertOString(aJsonWriter.finishAndGetAsOString());
     }
     else if (aCommand == ".uno:ExternalLinksDisabled")
     {

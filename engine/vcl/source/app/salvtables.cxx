@@ -423,7 +423,16 @@ void SalInstanceWidget::set_buildable_name(const OUString& rId) { return m_xWidg
 
 void SalInstanceWidget::set_help_id(const OUString& rId) { return m_xWidget->SetHelpId(rId); }
 
-OUString SalInstanceWidget::get_help_id() const { return m_xWidget->GetHelpId(); }
+OUString SalInstanceWidget::get_help_id() const
+{
+    // A dialog held across engine shutdown can outlive its VCL window: the
+    // VclPtr stays non-null after dispose(), but GetHelpId() reads the freed
+    // WindowImpl (EXC_BAD_ACCESS copying maHelpId at a small offset). Report no
+    // id instead; callers treat that as "the widget is already gone".
+    if (!m_xWidget || m_xWidget->isDisposed())
+        return OUString();
+    return m_xWidget->GetHelpId();
+}
 
 void SalInstanceWidget::set_hexpand(bool bExpand) { m_xWidget->set_hexpand(bExpand); }
 

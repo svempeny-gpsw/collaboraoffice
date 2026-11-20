@@ -330,7 +330,16 @@ void SwDoc::SetFootnoteInfo(const SwFootnoteInfo& rInfo)
                         rInfo.GetSuffix() != rOld.GetSuffix();
     SwCharFormat *pOldChrFormat = rOld.GetCharFormat( *this ),
               *pNewChrFormat = rInfo.GetCharFormat( *this );
-    bool bFootnoteChrFormats = pOldChrFormat != pNewChrFormat;
+    // The anchor style must trigger the same re-attribution as the
+    // footnote-number style: the layout reads GetAnchorCharFormat live
+    // only when it re-formats an anchor portion, so an anchor-only change
+    // that skips the SetNumber sweep leaves every existing mark's glyph in
+    // the old style (found live 2026-10-24: Character picks restyled the
+    // document, Anchor picks only changed the model). Compare the raw
+    // members - the Get*CharFormat getters re-derive from the pool id and
+    // would absorb rOld into the new holder before the compare.
+    bool bAnchorChrFormats = rOld.GetCurrentCharFormat(true) != rInfo.GetCurrentCharFormat(true);
+    bool bFootnoteChrFormats = pOldChrFormat != pNewChrFormat || bAnchorChrFormats;
 
     *mpFootnoteInfo = rInfo;
 
@@ -404,7 +413,11 @@ void SwDoc::SetEndNoteInfo(const SwEndNoteInfo& rInfo)
                         GetEndNoteInfo().GetPageDesc( *this );
     SwCharFormat *pOldChrFormat = GetEndNoteInfo().GetCharFormat( *this ),
               *pNewChrFormat = rInfo.GetCharFormat( *this );
-    bool bFootnoteChrFormats = pOldChrFormat != pNewChrFormat;
+    // Same anchor re-attribution trigger as SetFootnoteInfo above: raw
+    // member compare, since the pool-absorbing getters would mask the
+    // difference before the compare could see it.
+    bool bAnchorChrFormats = GetEndNoteInfo().GetCurrentCharFormat(true) != rInfo.GetCurrentCharFormat(true);
+    bool bFootnoteChrFormats = pOldChrFormat != pNewChrFormat || bAnchorChrFormats;
 
     *mpEndNoteInfo = rInfo;
 

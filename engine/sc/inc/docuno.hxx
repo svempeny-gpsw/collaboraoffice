@@ -124,6 +124,31 @@ private:
 
     OUString                maBuildId;
     std::vector<sal_Int32>  maValidPages;
+
+    // Result of the most recent .inspire:Solve request, reported back through
+    // .inspire:GetSolverResult.  The native solver sheet sends one request and
+    // then reads this snapshot; keeping it on the document (rather than in a
+    // dialog) means the kit thread owns the whole solve and the UI never has to
+    // poll UNO.
+    struct SolverOutcome
+    {
+        bool                    mbSuccess = false;
+        OUString                maRequestId;
+        OUString                maStatus;
+        OUString                maMessage;
+        OUString                maObjective;
+        OUString                maObjectiveText;
+        OUString                maEngine;
+        double                  mfObjectiveValue = 0.0;
+        sal_Int64               mnElapsedMs = 0;
+        std::vector<OUString>   maVariableRefs;
+        std::vector<double>     maVariableValues;
+        std::vector<double>     maVariableOldValues;
+    };
+    SolverOutcome           maSolverOutcome;
+
+    bool                    solveFromCommand(std::string_view rCommand);
+    void                    writeSolverOutcome(tools::JsonWriter& rJsonWriter) const;
 protected:
     const SfxItemPropertySet&   GetPropertySet() const { return aPropSet; }
 
@@ -412,6 +437,11 @@ public:
 
     /// @see vcl::ITiledRenderable::getCommandValues().
     void getCommandValues(tools::JsonWriter& rJsonWriter, std::string_view rCommand) override;
+
+    /// @see vcl::ITiledRenderable::postInspireCommand().
+    /// Handles the Calc write routes (.inspire:SetRange); returns false for
+    /// any command it does not own so the base (no-op) behaviour applies.
+    bool postInspireCommand(std::string_view rCommand) override;
 
 private:
     Size getDocumentSize(SCCOL& rnTiledRenderingAreaEndCol, SCROW& rnTiledRenderingAreaEndRow );

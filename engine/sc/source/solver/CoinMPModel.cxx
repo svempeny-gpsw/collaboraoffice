@@ -186,7 +186,13 @@ coinmpSolveLinearModel(const cpo::uno::Sequence<table::CellAddress>& rVariables,
         }
     }
 
-    aResult.bSuccess = (nResult == SOLV_CALL_SUCCESS);
+    // CoinOptimizeProblem reports whether the call ran, not whether the model
+    // was solved to optimality. Clp/Cbc return SOLV_CALL_SUCCESS for a
+    // completed solve whose status is infeasible, unbounded or stopped, and
+    // the primal vector in that case can violate the constraints. Treat only
+    // status 0 (optimal) as success so the UI never applies such a vector.
+    const int nSolutionStatus = CoinGetSolutionStatus(hProblem);
+    aResult.bSuccess = (nResult == SOLV_CALL_SUCCESS && nSolutionStatus == 0);
     if (aResult.bSuccess)
     {
         aResult.aSolution.resize(nVariables);
@@ -195,7 +201,7 @@ coinmpSolveLinearModel(const cpo::uno::Sequence<table::CellAddress>& rVariables,
     }
     else
     {
-        aResult.nStatus = CoinGetSolutionStatus(hProblem);
+        aResult.nStatus = nSolutionStatus;
     }
 
     CoinUnloadProblem(hProblem);

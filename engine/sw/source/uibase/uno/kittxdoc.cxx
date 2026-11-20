@@ -33,15 +33,33 @@
 #include <tools/urlobj.hxx>
 #include <xmloff/odffields.hxx>
 #include <sfx2/kit/helper.hxx>
+#include <sfx2/watermarkitem.hxx>
+
+#include <hintids.hxx>
+#include <swcrsr.hxx>
 
 #include <IDocumentMarkAccess.hxx>
 #include <IDocumentRedlineAccess.hxx>
+#include <SwStyleNameMapper.hxx>
+#include <cellatr.hxx>
 #include <doc.hxx>
 #include <docsh.hxx>
+#include <charfmt.hxx>
+#include <fmtcol.hxx>
+#include <ftnidx.hxx>
+#include <ftninfo.hxx>
+#include <fmtftn.hxx>
 #include <fmtrfmrk.hxx>
 #include <ndarr.hxx>
 #include <section.hxx>
 #include <shellio.hxx>
+#include <sortopt.hxx>
+#include <swtable.hxx>
+#include <tblsel.hxx>
+#include <txtftn.hxx>
+#include <swtypes.hxx>
+#include <pam.hxx>
+#include <swwait.hxx>
 #include <unocrsr.hxx>
 #include <wrtsh.hxx>
 #include <txtrfmrk.hxx>
@@ -49,6 +67,10 @@
 #include <redline.hxx>
 #include <unoredline.hxx>
 #include <unoredlines.hxx>
+
+#include <svl/numformat.hxx>
+#include <svl/zforlist.hxx>
+#include <svl/zformat.hxx>
 
 #include <unoport.hxx>
 #include <unoprnms.hxx>
@@ -1488,6 +1510,927 @@ OUString SwXTextDocument::getPartInfo(int /*nPart*/)
     return OUString::fromUtf8(jsonWriter.finishAndGetAsOString());
 }
 
+/// Which of the two footnote blocks a route is addressing.
+///
+/// The dialog is one window with two tabs, and the two blocks share
+/// `SwEndNoteInfo`'s numbering format, start offset, prefix/suffix and three
+/// style slots - only footnotes add a position, a separator and a counting
+/// rule. So one route with a `kind` parameter covers both.
+bool lcl_isEndNote(const std::map<OUString, OUString>& rArguments)
+{
+    auto it = rArguments.find(u"kind"_ustr);
+    return it != rArguments.end() && it->second == u"endnote";
+}
+
+/// The index in `rIdxs` of the note the position is "in" - its anchor
+/// character in the body text, or its text area - and `rIdxs.size()` when
+/// the position is in neither. The two tests are the engine's own:
+/// `SwEditShell::GetCurFootnote`'s anchor-char look-up, and
+/// `SwCursor::GotoFootnoteAnchor`'s enclosing-start-node match.
+static size_t lcl_noteIndexAtPosition(const SwFootnoteIdxs& rIdxs,
+                                      const SwPosition& rPos)
+{
+    if (const SwTextNode* pTextNode = rPos.GetNode().GetTextNode())
+    {
+        if (SwTextAttr* pAttr = pTextNode->GetTextAttrForCharAt(
+                rPos.GetContentIndex(), RES_TXTATR_FTN))
+        {
+            const SwTextFootnote* pFootnote = static_cast<SwTextFootnote*>(pAttr);
+            for (size_t n = 0; n < rIdxs.size(); ++n)
+                if (rIdxs[n] == pFootnote)
+                    return n;
+        }
+    }
+    if (const SwStartNode* pSttNd = rPos.GetNode().FindFootnoteStartNode())
+    {
+        for (size_t n = 0; n < rIdxs.size(); ++n)
+            if (rIdxs[n]->GetStartNode()
+                && pSttNd == &rIdxs[n]->GetStartNode()->GetNode())
+                return n;
+    }
+    return rIdxs.size();
+}
+
+/// Whether the anchor walk in one direction, started where the caret is,
+/// would reach a *different* note. This is the insert dialog's trial-cursor
+/// guard (insfnote.cxx Init), tightened for the case the dialog's own
+/// compare misses:
+///
+/// - the trial runs the same walk from the same position the real
+///   `.uno:JumpToNext/PrevFootnote` will use - so a live button is a
+///   promise the press actually lands on a different note, never a shot
+///   in the dark;
+/// - a landing on the caret's **own note** counts as no move. In a
+///   single-note document both directions wrap onto the note itself
+///   (`SearchLabel::EndWrapped`/`StartWrapped`), whose only visible effect
+///   is the view scrolling to that note's anchor (found live 2026-10-25:
+///   "the footnote went to the top of the page"). The dialog's
+///   position-equality compare is kept as a second line of defence for a
+///   caret sitting exactly on an anchor.
+static bool lcl_canWalkToNote(const SwFootnoteIdxs& rIdxs,
+                              const SwPosition& rPos, bool bNext)
+{
+    if (rIdxs.empty())
+        return false;
+
+    const size_t nCurrent = lcl_noteIndexAtPosition(rIdxs, rPos);
+
+    SwCursor aTest(rPos, nullptr);
+    const bool bMoved = bNext ? aTest.GotoNextFootnoteAnchor()
+                              : aTest.GotoPrevFootnoteAnchor();
+    if (!bMoved)
+        return false;
+    if (*aTest.GetPoint() == rPos)
+        return false;   // the dialog's own compare, for a same-position landing
+
+    const size_t nLanded = lcl_noteIndexAtPosition(rIdxs, *aTest.GetPoint());
+    if (nLanded >= rIdxs.size())
+        return false;   // a landing always sits on an anchor - refuse a miss
+    return nLanded != nCurrent;
+}
+
+/// Implements getCommandValues(".inspire:GetFootnoteSettings?kind=footnote").
+///
+/// Reads the document's footnote (or endnote) block **straight off SwDoc** -
+/// the same `SwFootnoteInfo` the "Footnotes and Endnotes" dialog edits.
+///
+/// No UNO in the path, and that is not a shortcut: the interface that would
+/// carry this, `text.XFootnotesSettingsSupplier`, is declared in offapi and
+/// implemented nowhere in sw (only the QA tests reference it), and
+/// `SwXDocumentSettings` exposes one footnote property out of twelve. The C++
+/// class is the only way in - and the fastest one.
+///
+/// The JSON is flat: these values come from C++ fields, not from `Any`s, so
+/// there is no type tag to carry. `startAt` is the dialog's own 1-based view
+/// of `m_nFootnoteOffset`.
+void GetFootnoteSettings(tools::JsonWriter& rJsonWriter, SwDocShell* pDocShell,
+                         const std::map<OUString, OUString>& rArguments)
+{
+    SwDoc* pDoc = pDocShell->GetDoc();
+    if (!pDoc)
+        return;
+
+    const bool bEndNote = lcl_isEndNote(rArguments);
+    const SwEndNoteInfo& rInfo = bEndNote
+        ? static_cast<const SwEndNoteInfo&>(pDoc->GetEndNoteInfo())
+        : static_cast<const SwEndNoteInfo&>(pDoc->GetFootnoteInfo());
+
+    rJsonWriter.put("kind", bEndNote ? "endnote" : "footnote");
+    rJsonWriter.put("numberingType",
+                    static_cast<sal_Int16>(rInfo.m_aFormat.GetNumberingType()));
+    rJsonWriter.put("startAt", static_cast<sal_Int32>(rInfo.m_nFootnoteOffset) + 1);
+    rJsonWriter.put("prefix", rInfo.GetPrefix());
+    rJsonWriter.put("suffix", rInfo.GetSuffix());
+
+    // How many marks the document actually carries - the card's "nothing
+    // to act on yet" cue (the mockup's dim rule needs to know whether the
+    // settings have any visible subject). Counting the footnote array is
+    // the same enumerate the layout walks; endnotes are the marks flagged
+    // IsEndNote.
+    {
+        const SwFootnoteIdxs& rIdxs = pDoc->GetFootnoteIdxs();
+        sal_Int32 nCount = 0;
+        for (size_t nPos = 0; nPos < rIdxs.size(); ++nPos)
+            if (rIdxs[nPos]->GetFootnote().IsEndNote() == bEndNote)
+                ++nCount;
+        rJsonWriter.put("markCount", nCount);
+    }
+
+    // The card's Text row must always have a pickable name, exactly as the
+    // dialog's listbox does (docfnote.cxx Reset: when the block never
+    // carried an explicit coll it *shows the pool default* instead of
+    // leaving the box empty). GetFootnoteTextColl() legitimately returns
+    // null in that state; resolve the defaulted name through the pool id,
+    // and the write side resolves it through GetParaStyle. Without this the
+    // row read "None" (disabled) for the whole session even with a mark on
+    // the page (found live 2026-10-24).
+    UIName sStr;
+    if (const SwTextFormatColl* pText = rInfo.GetFootnoteTextColl())
+        rJsonWriter.put("textStyle", pText->GetName().toString());
+    else
+    {
+        SwStyleNameMapper::FillUIName(
+            bEndNote ? SwPoolFormatId::COLL_ENDNOTE : SwPoolFormatId::COLL_FOOTNOTE,
+            sStr);
+        rJsonWriter.put("textStyle", sStr.toString());
+    }
+    if (const SwCharFormat* pChar = rInfo.GetCharFormat(*pDoc))
+        rJsonWriter.put("charStyle", pChar->GetName().toString());
+    if (const SwCharFormat* pAnchor = rInfo.GetAnchorCharFormat(*pDoc))
+        rJsonWriter.put("anchorStyle", pAnchor->GetName().toString());
+
+    // The page style the note areas land on - the dialog's `pagestylelb`
+    // (endnote page: always live; footnote page: live only while the marks
+    // are collected at the end of the document, which is why the dialog
+    // greys it at "End of page" - docfnote.cxx ToggleHdl). Both blocks carry
+    // one, so both answer it: the card decides whether the row is live from
+    // `position`, exactly as the dialog does. `GetPageDesc` resolves the
+    // default when the block never carried an explicit desc, so the picker
+    // always has a name.
+    rJsonWriter.put("pageStyle", rInfo.GetPageDesc(*pDoc)->GetName().toString());
+
+    // The note under the caret - the "This note" block of the card's More
+    // options popover (custom mark, and the footnote ⇄ endnote conversion).
+    // SwEditShell::GetCurFootnote is the shell's own test for "the cursor is
+    // on a note anchor"; it fills the mark string and the kind, which is
+    // everything the two rows need to seed. Absent when the caret is
+    // elsewhere: the popover dims those rows rather than guessing.
+    if (SwWrtShell* pWrtShell = pDocShell->GetWrtShell())
+    {
+        SwFormatFootnote aCur;
+        const bool bOnNote = pWrtShell->GetCurFootnote(&aCur);
+        rJsonWriter.put("cursorOnNote", bOnNote);
+        if (bOnNote)
+        {
+            rJsonWriter.put("cursorMark", aCur.GetNumStr());
+            rJsonWriter.put("cursorIsEndnote", aCur.IsEndNote());
+        }
+
+        // The More options popover's note-navigation pair. `.uno:
+        // JumpToNext/PrevFootnote` walks the document's anchor index and
+        // **wraps** at either end (SwCursor::Goto{Next,Prev}FootnoteAnchor,
+        // SearchLabel::EndWrapped/StartWrapped) - in a single-note document
+        // both directions land back on the note's own anchor, and the jump
+        // is indistinguishable from "scroll the view to the footnote"
+        // (reported live 2026-10-25). The engine's own insert dialog guards
+        // exactly this case with a trial SwCursor (insfnote.cxx Init);
+        // these two flags are that guard, computed here so the popover can
+        // disable a button whose press would not actually move anywhere.
+        const SwFootnoteIdxs& rIdxs = pDoc->GetFootnoteIdxs();
+        const SwPosition& rCaret = *pWrtShell->GetCursor()->GetPoint();
+        rJsonWriter.put("canGoPrev", lcl_canWalkToNote(rIdxs, rCaret, false));
+        rJsonWriter.put("canGoNext", lcl_canWalkToNote(rIdxs, rCaret, true));
+    }
+
+    if (!bEndNote)
+    {
+        const SwFootnoteInfo& rFoot = pDoc->GetFootnoteInfo();
+        rJsonWriter.put("position", static_cast<sal_Int16>(rFoot.m_ePos));
+        rJsonWriter.put("counting", static_cast<sal_Int16>(rFoot.m_eNum));
+        rJsonWriter.put("separatorText", rFoot.m_aQuoVadis);
+        rJsonWriter.put("continuationNotice", rFoot.m_aErgoSum);
+    }
+}
+
+/// Implements postInspireCommand(".inspire:SetFootnoteSettings?…").
+///
+/// Arguments as query parameters (`kind`, `property`, `value`), the shape
+/// `KitHelper::parseCommandParameters` already parses for the read side: no
+/// JSON body to build, no parser, no `Any` to box, no property name to look
+/// up. One edit writes one field of a copy and then hands the whole block to
+/// the **shell-level** `SwWrtShell::SetFootnoteInfo` / `SetEndNoteInfo` -
+/// the dialog's OK handler does the same (docfnote.cxx FillItemSet ->
+/// SwEditShell::Set…), and it means a rejected value cannot leave the block
+/// half-written.
+///
+/// The shell level is not a nicety: `SwEditShell::SetFootnoteInfo` brackets
+/// the doc write with `StartAllAction` … `CallChgLnk` … `EndAllAction`
+/// (editsh.cxx) - the EndAllAction is what flushes the layout invalidations
+/// to the tiled canvas. Calling the doc-level `SwDoc::SetFootnoteInfo`
+/// directly mutates the model but never repaints, and the document keeps
+/// showing the old settings until something else invalidates (found live
+/// 2026-10-24: the card's read-back showed new values over an old canvas).
+bool SetFootnoteSettings(SwDocShell* pDocShell,
+                         const std::map<OUString, OUString>& rArguments)
+{
+    SwWrtShell* pWrtShell = pDocShell->GetWrtShell();
+    SwDoc* pDoc = pDocShell->GetDoc();
+    if (!pDoc || !pWrtShell)
+        return false;
+
+    auto itProperty = rArguments.find(u"property"_ustr);
+    auto itValue = rArguments.find(u"value"_ustr);
+    if (itProperty == rArguments.end() || itValue == rArguments.end())
+        return false;
+
+    const OUString& rProperty = itProperty->second;
+    const OUString& rValue = itValue->second;
+    const bool bEndNote = lcl_isEndNote(rArguments);
+
+    SwFootnoteInfo aFoot = pDoc->GetFootnoteInfo();
+    SwEndNoteInfo aEnd = pDoc->GetEndNoteInfo();
+    SwEndNoteInfo& rInfo = bEndNote ? static_cast<SwEndNoteInfo&>(aEnd)
+                                    : static_cast<SwEndNoteInfo&>(aFoot);
+
+    if (rProperty == u"NumberingType")
+        rInfo.m_aFormat.SetNumberingType(static_cast<SvxNumType>(o3tl::toInt32(rValue)));
+    else if (rProperty == u"StartAt")
+        rInfo.m_nFootnoteOffset
+            = static_cast<sal_uInt16>(std::max<sal_Int32>(1, o3tl::toInt32(rValue)) - 1);
+    else if (rProperty == u"Prefix")
+        rInfo.SetPrefix(rValue);
+    else if (rProperty == u"Suffix")
+        rInfo.SetSuffix(rValue);
+    else if (rProperty == u"Counting" && !bEndNote)
+    {
+        aFoot.m_eNum = static_cast<SwFootnoteNum>(
+            std::clamp<sal_Int32>(o3tl::toInt32(rValue), FTNNUM_PAGE, FTNNUM_DOC));
+        // The dialog's NumCountHdl (docfnote.cxx): a pagewise or chapterwise
+        // counter restarts constantly, so "Start at" is meaningless - the
+        // combo handler pins the spinner back to 1 and OK writes it. Same
+        // net model state in one write.
+        if (aFoot.m_eNum != FTNNUM_DOC)
+            aFoot.m_nFootnoteOffset = 0;
+    }
+    else if (rProperty == u"Position" && !bEndNote)
+    {
+        aFoot.m_ePos = o3tl::toInt32(rValue) == FTNPOS_PAGE ? FTNPOS_PAGE : FTNPOS_CHAPTER;
+        // The dialog's ToggleHdl (docfnote.cxx): with marks collected at the
+        // chapter, pagewise/chapterwise numbering cannot be used - the combo
+        // is reduced to "Per document" (SelectNumbering(FTNNUM_DOC)). Same
+        // net model state in one write.
+        if (aFoot.m_ePos == FTNPOS_CHAPTER)
+            aFoot.m_eNum = FTNNUM_DOC;
+    }
+    else if (rProperty == u"SeparatorText" && !bEndNote)
+        aFoot.m_aQuoVadis = rValue;
+    else if (rProperty == u"ContinuationNotice" && !bEndNote)
+        aFoot.m_aErgoSum = rValue;
+    else if (rProperty == u"TextStyle")
+    {
+        // The dialog's FillItemSet resolves the para template with
+        // GETSTYLE_CREATEANY (docfnote.cxx:357): a pool style the document
+        // has not instantiated yet is materialized on demand. A bare
+        // FindTextFormatCollByName only searches the document's own
+        // collections, so every pool-only pick refused, the write reported
+        // false, and the card's authoritative re-read put the old pick back
+        // (found live 2026-10-24: every Text pick "reverted").
+        SwTextFormatColl* pColl = pWrtShell->GetParaStyle(UIName(rValue),
+                                                          SwWrtShell::GETSTYLE_CREATEANY);
+        if (!pColl)
+            return false;
+        rInfo.SetFootnoteTextColl(*pColl);
+    }
+    else if (rProperty == u"CharStyle" || rProperty == u"AnchorStyle")
+    {
+        // The dialog's lcl_GetCharFormat (docfnote.cxx:313) falls back to
+        // the style-sheet pool, so the picker's every entry resolves.
+        // GETSTYLE_CREATESOME is the shell's same contract: find in the
+        // document, else materialize the pooled format for a pool name.
+        // Bare FindCharFormatByName refused "Bullets", "Line Numbering",
+        // "Placeholder"… (pool-only names) and the pick visibly reverted.
+        SwCharFormat* pFormat = pWrtShell->GetCharStyle(UIName(rValue),
+                                                        SwWrtShell::GETSTYLE_CREATESOME);
+        if (!pFormat)
+            return false;
+        if (rProperty == u"CharStyle")
+            rInfo.SetCharFormat(pFormat);
+        else
+            rInfo.SetAnchorCharFormat(pFormat);
+    }
+    else if (rProperty == u"PageStyle")
+    {
+        // The dialog's `pagestylelb` (docfnote.cxx FillItemSet:
+        // `pInf->ChgPageDesc(m_pSh->FindPageDescByName(UIName(...), true))`).
+        // The `true` creates the desc on demand, same contract here - a
+        // rejected name is a refused write, never a silent default.
+        //
+        // Both blocks: an endnote area always lands on a page style, and a
+        // footnote area does too once the marks are collected at the end of
+        // the document (Position = End of document). The dialog only greys
+        // the combo in the per-page case - it still writes the value, so the
+        // card's dimmed-at-Bottom-of-page row stays a live write target the
+        // moment Position moves.
+        SwPageDesc* pDesc = pWrtShell->FindPageDescByName(
+            UIName(rValue), true);
+        if (!pDesc)
+            return false;
+        rInfo.ChgPageDesc(pDesc);
+    }
+    else
+        return false;
+
+    if (bEndNote)
+        pWrtShell->SetEndNoteInfo(aEnd);
+    else
+        pWrtShell->SetFootnoteInfo(aFoot);
+    return true;
+}
+
+/// Delete the document-last note mark of one kind through the model.
+///
+/// The anchor is the first character of the SwTextFootnote text attribute,
+/// at GetStart() in its body-text node. We pin a SwPaM over exactly that
+/// character and delete through the document rather than driving the shell
+/// cursor - so the route never depends on where the caret currently sits
+/// (the card may be used while the caret is in a footnote, a table, or a
+/// live selection). Deleting the anchor character is what removes the mark.
+///
+/// The caller owns the undo step and the action brackets: one mark is one
+/// undo, and "delete all" is one undo for the whole sweep.
+static bool lcl_deleteLastNoteMark(SwDoc& rDoc, bool bEndNote)
+{
+    const SwFootnoteIdxs& rIdxs = rDoc.GetFootnoteIdxs();
+    SwTextFootnote* pFound = nullptr;
+    for (size_t nPos = 0; nPos < rIdxs.size(); ++nPos)
+        if (rIdxs[nPos]->GetFootnote().IsEndNote() == bEndNote)
+            pFound = rIdxs[nPos];   // sorted_vector: last match = document-last
+    if (!pFound)
+        return false;
+
+    SwTextNode& rNode = const_cast<SwTextNode&>(pFound->GetTextNode());
+    const sal_Int32 nAnchor = pFound->GetStart();
+    SwPaM aPam(rNode, nAnchor);
+    aPam.SetMark();
+    aPam.GetPoint()->Assign(rNode, nAnchor + 1);
+    return rDoc.getIDocumentContentOperations().DeleteAndJoin(aPam);
+}
+
+/// Implements postInspireCommand(".inspire:DeleteFootnoteMark?kind=…").
+///
+/// Writer has no footnote delete command because deletion is not a settings
+/// write - a mark disappears when its anchor character is deleted, exactly
+/// as if the user selected the anchor glyph and pressed Delete. The sidebar
+/// card's Delete action lands here: find the document-last mark of the
+/// requested kind (the one the card's own Insert most likely just made),
+/// build a one-character range around its anchor, and delete it through the
+/// document. The model detaches the footnote frame and renumbers the rest,
+/// and the undo step and the canvas invalidation are the stock ones.
+bool DeleteFootnoteMark(SwDocShell* pDocShell,
+                        const std::map<OUString, OUString>& rArguments)
+{
+    SwWrtShell* pWrtShell = pDocShell->GetWrtShell();
+    SwDoc* pDoc = pDocShell->GetDoc();
+    if (!pDoc || !pWrtShell)
+        return false;
+
+    const bool bEndNote = lcl_isEndNote(rArguments);
+
+    pWrtShell->StartUndo(SwUndoId::DELETE);
+    pWrtShell->StartAllAction();
+    bool bRet = lcl_deleteLastNoteMark(*pDoc, bEndNote);
+    // InvalidateWindows (not AddPaintRect) is what repaints under LOK: it
+    // routes the full layout area to AddPendingKitInvalidation, which emits
+    // the invalidatetiles callback the tiled canvas needs after the mark
+    // and its frame are removed and the rest re-number.
+    if (bRet && pWrtShell->GetLayout())
+        pWrtShell->InvalidateWindows(pWrtShell->GetLayout()->getFrameArea());
+    pWrtShell->CallChgLnk();
+    pWrtShell->EndAllAction();
+    pWrtShell->EndUndo(SwUndoId::DELETE);
+    return bRet;
+}
+
+/// Implements postInspireCommand(".inspire:DeleteAllFootnoteMarks?kind=…").
+///
+/// The card's "Delete all footnotes…" - the cleanup a manuscript needs
+/// before it becomes an endnote document (or the other way round). The
+/// engine has no bulk delete either: the navigator's "make all footnotes
+/// endnotes" works by *selecting every anchor* and calling SetCurFootnote
+/// (content.cxx), which is a conversion, not a delete. So this sweeps the
+/// same single-mark delete the card's own Delete uses, from the document's
+/// last mark backwards, under **one** undo step: the user asked for one
+/// action and one ⌘Z must put it all back.
+bool DeleteAllFootnoteMarks(SwDocShell* pDocShell,
+                            const std::map<OUString, OUString>& rArguments)
+{
+    SwWrtShell* pWrtShell = pDocShell->GetWrtShell();
+    SwDoc* pDoc = pDocShell->GetDoc();
+    if (!pDoc || !pWrtShell)
+        return false;
+
+    const bool bEndNote = lcl_isEndNote(rArguments);
+
+    // Count first: the loop's own guard, so a mark that refuses to delete
+    // cannot spin forever.
+    sal_Int32 nRemaining = 0;
+    for (const auto& pIdx : pDoc->GetFootnoteIdxs())
+        if (pIdx->GetFootnote().IsEndNote() == bEndNote)
+            ++nRemaining;
+    if (!nRemaining)
+        return false;
+
+    pWrtShell->StartUndo(SwUndoId::DELETE);
+    pWrtShell->StartAllAction();
+    sal_Int32 nDeleted = 0;
+    while (nRemaining-- > 0 && lcl_deleteLastNoteMark(*pDoc, bEndNote))
+        ++nDeleted;
+    if (nDeleted && pWrtShell->GetLayout())
+        pWrtShell->InvalidateWindows(pWrtShell->GetLayout()->getFrameArea());
+    pWrtShell->CallChgLnk();
+    pWrtShell->EndAllAction();
+    pWrtShell->EndUndo(SwUndoId::DELETE);
+    return nDeleted > 0;
+}
+
+/// Implements postInspireCommand(".inspire:SetFootnoteMark?mark=…").
+///
+/// The custom mark Writer lets a note carry instead of a number - `*`, `†`,
+/// `‡`, or any string. The engine's insert dialog owns this today
+/// (insfnote.cxx Apply: `SwFormatFootnote aNote; aNote.SetNumStr(...);
+/// SetCurFootnote(aNote)`), and it is only reachable while inserting; the
+/// card's More options popover edits the note under the caret instead.
+///
+/// `SetCurFootnote` is the shell's own write: it keeps the note's kind and
+/// re-attaches the attribute, so the layout renumbers and the canvas
+/// repaints through the stock path. An empty `mark` means automatic - the
+/// dialog's own "automatic" radio.
+bool SetFootnoteMark(SwDocShell* pDocShell,
+                     const std::map<OUString, OUString>& rArguments)
+{
+    SwWrtShell* pWrtShell = pDocShell->GetWrtShell();
+    if (!pWrtShell)
+        return false;
+
+    auto itMark = rArguments.find(u"mark"_ustr);
+    if (itMark == rArguments.end())
+        return false;
+
+    SwFormatFootnote aCur;
+    if (!pWrtShell->GetCurFootnote(&aCur))
+        return false;   // the caret is not on a note anchor - nothing to edit
+
+    SwFormatFootnote aNote(aCur.IsEndNote());
+    aNote.SetNumStr(itMark->second);
+    return pWrtShell->SetCurFootnote(aNote);
+}
+
+/// Implements postInspireCommand(".inspire:SetFootnoteType?kind=…").
+///
+/// Convert the note under the caret in place: a footnote becomes an endnote
+/// and back. Same `SetCurFootnote` call as the mark route, with the kind
+/// flipped and the current mark carried over, so a `*`-marked note stays
+/// `*`-marked after the move. The navigator's "make all footnotes endnotes"
+/// is this same call over a multi-anchor selection (content.cxx); one note
+/// at a time is what the card offers, because a bulk conversion rewrites the
+/// document and belongs behind its own confirmation.
+bool SetFootnoteType(SwDocShell* pDocShell,
+                     const std::map<OUString, OUString>& rArguments)
+{
+    SwWrtShell* pWrtShell = pDocShell->GetWrtShell();
+    if (!pWrtShell)
+        return false;
+
+    const bool bEndNote = lcl_isEndNote(rArguments);
+
+    SwFormatFootnote aCur;
+    if (!pWrtShell->GetCurFootnote(&aCur))
+        return false;
+    if (aCur.IsEndNote() == bEndNote)
+        return true;    // already the requested kind - idempotent, not a failure
+
+    SwFormatFootnote aNote(bEndNote);
+    aNote.SetNumStr(aCur.GetNumStr());
+    return pWrtShell->SetCurFootnote(aNote);
+}
+
+/// srtdlg.cxx's lcl_GetSelTable, verbatim: the shape of the current table
+/// selection as the Sort dialog bounds its column/row spinners - selected
+/// lines, and boxes in the first selected line.
+static bool lcl_GetSortSelTable(SwWrtShell const& rSh, sal_uInt16& rX, sal_uInt16& rY)
+{
+    const SwTableNode* pTableNd = rSh.IsCursorInTable();
+    if (!pTableNd)
+        return false;
+
+    FndBox_ aFndBox(nullptr, nullptr);
+
+    // look for all boxes / lines
+    {
+        SwSelBoxes aSelBoxes;
+        ::GetTableSel(rSh, aSelBoxes);
+        FndPara aPara(aSelBoxes, &aFndBox);
+        const SwTable& rTable = pTableNd->GetTable();
+        ForEach_FndLineCopyCol(const_cast<SwTableLines&>(rTable.GetTabLines()), &aPara);
+    }
+    rX = aFndBox.GetLines().size();
+    if (!rX)
+        return false;
+
+    rY = aFndBox.GetLines().front()->GetBoxes().size();
+    return true;
+}
+
+/// Implements getCommandValues(".inspire:GetSortContext").
+///
+/// One read that orients the Sort card - nothing to preview, the card's
+/// controls are user-chosen. `rows`/`cols` use the dialog's own arithmetic
+/// (lcl_GetSelTable moved above); `lang` is the app language, the dialog's
+/// own default for its language picker (srtdlg.cxx:171).
+void GetSortContext(tools::JsonWriter& rJsonWriter, SwDocShell* pDocShell)
+{
+    SwWrtShell* pWrtShell = pDocShell->GetWrtShell();
+    if (!pWrtShell)
+        return;
+
+    const bool bInTable = pWrtShell->IsCursorInTable() != nullptr;
+    rJsonWriter.put("inTable", bInTable);
+    rJsonWriter.put("tableMode", pWrtShell->IsTableMode());
+
+    const LanguageType nLang = GetAppLanguage();
+    rJsonWriter.put("lang", static_cast<sal_Int32>(static_cast<sal_uInt16>(nLang)));
+
+    if (!bInTable)
+        return;
+
+    sal_uInt16 nX = 0, nY = 0;
+    if (lcl_GetSortSelTable(*pWrtShell, nX, nY))
+    {
+        // The dialog's semantics: sorting rows, the column spinner maxes at
+        // the boxes of the first line (nY); sorting columns, at the lines
+        // (nX). The card labels these cols/rows.
+        rJsonWriter.put("rows", static_cast<sal_Int32>(nX));
+        rJsonWriter.put("cols", static_cast<sal_Int32>(nY));
+    }
+}
+
+/// Implements postInspireCommand(".inspire:Sort?...").
+///
+/// The write half of the Sort dialog (srtdlg.cxx's Apply()): builds
+/// `SwSortOptions` from the query parameters and hands them to
+/// `SwWrtShell::Sort` under StartAllAction, exactly the dialog's call shape.
+/// Parameters (percent-decoded by `KitHelper::parseCommandParameters`):
+///
+/// - dir: "cols" | "rows" - the dialog's Columns/Rows direction ["rows"]
+/// - deli: "tab", or the separator character itself ["tab"]
+/// - lang: LanguageType id, 0 keeps the app language
+/// - matchCase: "1" case-sensitive, "0" ignore-case ["0"]
+/// - key[n]=col:type:asc for n=1..3; `type` is "numeric" or a collator
+///   algorithm id. The dialog's "Numeric" entry clears the type, and
+///   `SwSortKey` derives bIsNumeric from the empty sSortType - the wire
+///   mirrors that rule ("numeric" -> empty sSortType).
+///
+/// A malformed key parameter rejects the whole request: a partially built
+/// option set would sort with defaults the user never asked for.
+bool ApplySort(SwDocShell* pDocShell, const std::map<OUString, OUString>& rArguments)
+{
+    SwWrtShell* pWrtShell = pDocShell->GetWrtShell();
+    if (!pWrtShell)
+        return false;
+
+    // Keys first: reject before touching any option state.
+    SwSortOptions aOptions;
+    for (int n = 1; n <= 3; ++n)
+    {
+        const OUString sKeyName = "key" + OUString::number(n);
+        auto itKey = rArguments.find(sKeyName);
+        if (itKey == rArguments.end())
+            continue;
+
+        sal_Int32 nIdx = 0;
+        const OUString& rSpec = itKey->second;
+        const OUString sCol = rSpec.getToken(0, ':', nIdx);
+        const OUString sType = rSpec.getToken(0, ':', nIdx);
+        const OUString sAsc = rSpec.getToken(0, ':', nIdx);
+        if (nIdx <= 0 || sAsc.isEmpty())
+            return false;
+
+        const sal_Int32 nCol = std::max<sal_Int32>(1, o3tl::toInt32(sCol));
+        // The dialog clears the type for its "Numeric" entry; SwSortKey's
+        // ctor sets bIsNumeric from the empty sSortType. Algorithm ids are
+        // plain ASCII tokens, no escaping concerns.
+        const OUString sSortType = sType == u"numeric" ? OUString() : sType;
+        aOptions.aKeys.push_back(SwSortKey(static_cast<sal_uInt16>(nCol), sSortType,
+                                           sAsc == u"desc" ? SwSortOrder::Descending
+                                                           : SwSortOrder::Ascending));
+    }
+    if (aOptions.aKeys.empty())
+        return false;
+
+    OUString sDir;
+    if (auto it = rArguments.find(u"dir"_ustr); it != rArguments.end())
+        sDir = it->second;
+    aOptions.eDirection = sDir == u"cols" ? SwSortDirection::Columns : SwSortDirection::Rows;
+
+    // The dialog's GetDelimChar: tab by default, else the entry's first
+    // character (a table sort ignores it - the dialog disables those
+    // radios in-table at srtdlg.cxx:131).
+    sal_Unicode cDeli = '\t';
+    if (auto it = rArguments.find(u"deli"_ustr); it != rArguments.end())
+    {
+        if (it->second != u"tab" && !it->second.isEmpty())
+            cDeli = it->second[0];
+    }
+    aOptions.cDeli = cDeli;
+
+    LanguageType nLang = GetAppLanguage();
+    if (auto it = rArguments.find(u"lang"_ustr); it != rArguments.end())
+    {
+        const sal_Int32 nWire = o3tl::toInt32(it->second);
+        if (nWire > 0)
+            nLang = static_cast<LanguageType>(nWire);
+    }
+    aOptions.nLanguage = nLang;
+
+    bool bCaseSensitive = false;
+    if (auto it = rArguments.find(u"matchCase"_ustr); it != rArguments.end())
+        bCaseSensitive = it->second == u"1";
+    aOptions.bIgnoreCase = !bCaseSensitive;
+
+    aOptions.bTable = pWrtShell->IsTableMode();
+
+    bool bRet;
+    {
+        SwWait aWait(*pDocShell, true);
+        pWrtShell->StartAllAction();
+        bRet = pWrtShell->Sort(aOptions);
+        if (bRet)
+            pWrtShell->SetModified();
+        pWrtShell->EndAllAction();
+    }
+    return bRet;
+}
+
+/// Implements getCommandValues(".inspire:GetNumberFormat").
+///
+/// Reads the current box selection's number format exactly the way the
+/// table's "Number Format" dialog State() does (tabsh.cxx:773): the shell
+/// call rides the selected cell range and falls back to the cursor's own
+/// cell when no range is selected. A mixed selection has no FORMAT entry
+/// (tdf#132111), and a box without an explicit format answers none - the
+/// card treats both as nil, the engine's honest answer.
+///
+/// `sample` is the formatter's own rendering of the box value, the same
+/// preview value the dialog feeds on.
+void GetNumberFormat(tools::JsonWriter& rJsonWriter, SwDocShell* pDocShell)
+{
+    SwWrtShell* pWrtShell = pDocShell->GetWrtShell();
+    if (!pWrtShell)
+        return;
+
+    rJsonWriter.put("inTable", pWrtShell->IsCursorInTable() != nullptr);
+
+    SfxItemSetFixed<RES_BOXATR_FORMAT, RES_BOXATR_FORMAT, RES_BOXATR_VALUE, RES_BOXATR_VALUE>
+        aBoxSet(pWrtShell->GetAttrPool());
+    if (!pWrtShell->GetTableBoxFormulaAttrs(aBoxSet))
+        return;
+
+    SvNumberFormatter* pFormatter = pWrtShell->GetNumberFormatter();
+
+    sal_uInt32 nKey = NUMBERFORMAT_ENTRY_NOT_FOUND;
+    if (const SwTableBoxNumFormat* pFormat = aBoxSet.GetItemIfSet(RES_BOXATR_FORMAT))
+    {
+        nKey = pFormat->GetValue();
+        rJsonWriter.put("formatKey", static_cast<sal_Int64>(nKey));
+        if (pFormatter)
+            if (const SvNumberformat* pEntry = pFormatter->GetEntry(nKey))
+                rJsonWriter.put("code", pEntry->GetFormatstring());
+    }
+
+    if (nKey != NUMBERFORMAT_ENTRY_NOT_FOUND)
+    {
+        if (const SwTableBoxValue* pValue = aBoxSet.GetItemIfSet(RES_BOXATR_VALUE))
+        {
+            if (pFormatter)
+            {
+                OUString sOut;
+                const Color* pColor = nullptr;
+                pFormatter->GetOutputString(pValue->GetValue(), nKey, sOut, &pColor);
+                rJsonWriter.put("sample", sOut);
+            }
+        }
+    }
+}
+
+/// Implements postInspireCommand(".inspire:SetNumberFormat").
+///
+/// The write half of the "Number Format" dialog, through the same code path
+/// as `.uno:NumberFormat` (tabsh.cxx:1932): resolve a formatter key from
+/// either `standard=NAME` (one of the shell's FN_NUMBER_* shortcuts, TEXT
+/// mapping to the box-attribute's default text format) or `code=...`
+/// (GetEntryKey, then PutEntry on miss - a bad code is rejected by the
+/// formatter itself), then write the one RES_BOXATR_FORMAT attribute via
+/// SetTableBoxFormulaAttrs. The language follows the cursor, exactly as
+/// ExecNumberFormat takes it.
+///
+/// Ack contract: `true` means the attribute was written; the card's
+/// mandatory re-read shows the resolved key (an unchanged read-back is the
+/// dialog's silent rejection).
+bool SetNumberFormat(SwDocShell* pDocShell, const std::map<OUString, OUString>& rArguments)
+{
+    SwWrtShell* pWrtShell = pDocShell->GetWrtShell();
+    if (!pWrtShell)
+        return false;
+
+    SvNumberFormatter* pFormatter = pWrtShell->GetNumberFormatter();
+    if (!pFormatter)
+        return false;
+
+    const LanguageType eLang = pWrtShell->GetCurLang();
+    sal_uInt32 nNumberFormat = NUMBERFORMAT_ENTRY_NOT_FOUND;
+
+    if (auto it = rArguments.find(u"code"_ustr); it != rArguments.end() && !it->second.isEmpty())
+    {
+        OUString aCode(it->second);
+        nNumberFormat = pFormatter->GetEntryKey(aCode, eLang);
+        if (NUMBERFORMAT_ENTRY_NOT_FOUND == nNumberFormat)
+        {
+            // Re-enter
+            sal_Int32 nErrPos;
+            SvNumFormatType nType;
+            if (!pFormatter->PutEntry(aCode, nErrPos, nType, nNumberFormat, eLang))
+                nNumberFormat = NUMBERFORMAT_ENTRY_NOT_FOUND;
+        }
+    }
+    else if (auto itStandard = rArguments.find(u"standard"_ustr); itStandard != rArguments.end())
+    {
+        SvNumFormatType nFormatType = SvNumFormatType::ALL;
+        sal_uInt16 nOffset = 0;
+        const OUString& rStandard = itStandard->second;
+        if (rStandard == u"NUMBER")
+            nFormatType = SvNumFormatType::NUMBER;
+        else if (rStandard == u"TWODEC")
+        {
+            nFormatType = SvNumFormatType::NUMBER;
+            nOffset = NF_NUMBER_1000DEC2;
+        }
+        else if (rStandard == u"SCIENTIFIC")
+            nFormatType = SvNumFormatType::SCIENTIFIC;
+        else if (rStandard == u"DATE")
+            nFormatType = SvNumFormatType::DATE;
+        else if (rStandard == u"TIME")
+            nFormatType = SvNumFormatType::TIME;
+        else if (rStandard == u"CURRENCY")
+            nFormatType = SvNumFormatType::CURRENCY;
+        else if (rStandard == u"PERCENT")
+            nFormatType = SvNumFormatType::PERCENT;
+        else if (rStandard == u"TEXT")
+        {
+            // The box-attribute's own default: "the number formatter's
+            // default locale's @ Text format" (cellatr.hxx).
+            nNumberFormat = getSwDefaultTextFormat();
+        }
+        else
+            return false;
+
+        if (nFormatType != SvNumFormatType::ALL)
+            nNumberFormat = pFormatter->GetStandardFormat(nFormatType, eLang) + nOffset;
+    }
+    else
+        return false;
+
+    if (NUMBERFORMAT_ENTRY_NOT_FOUND == nNumberFormat)
+        return false;
+
+    SfxItemSetFixed<RES_BOXATR_FORMAT, RES_BOXATR_FORMAT> aBoxSet(pWrtShell->GetAttrPool());
+    aBoxSet.Put(SwTableBoxNumFormat(nNumberFormat));
+    pWrtShell->SetTableBoxFormulaAttrs(aBoxSet);
+    return true;
+}
+
+/// Implements getCommandValues(".inspire:GetWatermark").
+///
+/// The native Watermark popover's seed. `SwEditShell::GetWatermark` is the
+/// same read the engine's own dialog performs: `watermarkdialog.cxx`
+/// InitFields asks the SID_WATERMARK dispatcher for its state, and
+/// `docst.cxx` fills that state from this call - so the popover and the
+/// dialog cannot disagree about what is on the page.
+///
+/// An absent watermark answers as an **empty text**, not as a sentinel and
+/// not as an error: the popover's "insert" state is `text.isEmpty()`, the
+/// same test `SwEditShell::SetWatermark` uses for its remove case
+/// (`bNoWatermark`, edfcol.cxx), so one flag cannot disagree with the other.
+void GetWatermark(tools::JsonWriter& rJsonWriter, SwDocShell* pDocShell)
+{
+    SwWrtShell* pWrtShell = pDocShell->GetWrtShell();
+    if (!pWrtShell)
+        return;
+
+    const SfxWatermarkItem aItem = pWrtShell->GetWatermark();
+    rJsonWriter.put("text", aItem.GetText());
+    rJsonWriter.put("font", aItem.GetFont());
+    rJsonWriter.put("angle", static_cast<sal_Int32>(aItem.GetAngle()));
+    rJsonWriter.put("transparency", static_cast<sal_Int32>(aItem.GetTransparency()));
+    // 0xRRGGBB, the same packing the dialog hands to `.uno:Watermark`'s
+    // Color item (watermarkdialog.cxx OKButtonHdl: GetRGBColor()).
+    rJsonWriter.put("color", static_cast<sal_Int32>(aItem.GetColor().GetRGBColor()));
+
+    // The popover's Pages row. `pageStyle` is the style the caret is on (the
+    // one "Only this page style" would write to); the two counts say whether
+    // a scope choice is meaningful at all (a document that uses one page
+    // style has no second answer) and which scope is currently in force
+    // (nWith == nUsed is "all pages", 0 < nWith < nUsed is "some").
+    {
+        const SwPageDesc& rDesc = pWrtShell->GetPageDesc(pWrtShell->GetCurPageDesc());
+        ProgName aProg;
+        SwStyleNameMapper::FillProgName(rDesc.GetName(), aProg,
+                                        SwGetPoolIdFromName::PageDesc);
+        UIName aUi;
+        SwStyleNameMapper::FillUIName(aProg, aUi, SwGetPoolIdFromName::PageDesc);
+        rJsonWriter.put("pageStyle", aUi.toString());
+    }
+    sal_Int32 nUsed = 0;
+    sal_Int32 nWithWatermark = 0;
+    pWrtShell->GetWatermarkPageStyles(nUsed, nWithWatermark);
+    rJsonWriter.put("pageStyleCount", nUsed);
+    rJsonWriter.put("watermarkedPageStyleCount", nWithWatermark);
+}
+
+/// Implements postInspireCommand(".inspire:SetWatermark?text=…&font=…&angle=…&transparency=…&color=…").
+///
+/// One call to `SwEditShell::SetWatermark` - exactly what the dialog reaches
+/// through `.uno:Watermark`'s item arguments (docsh2.cxx, SID_WATERMARK), so
+/// this route adds a seam, not a second model path.
+///
+/// **The empty text is not an error.** It is the dialog's own remove case
+/// (`bNoWatermark` in edfcol.cxx): every page style that carries a header
+/// loses its watermark shape and styles without one are left alone. That is
+/// what makes the popover's Remove button possible without a second route.
+///
+/// No argument is mandatory: a missing angle keeps the dialog's 45° default
+/// and a missing transparency its 50%, because a partial write should mean
+/// "leave that alone", not "reset to zero" (the sal_Int32 → sal_Int16
+/// narrowing trap this file's footnote route already documents).
+bool SetWatermark(SwDocShell* pDocShell, const std::map<OUString, OUString>& rArguments)
+{
+    SwWrtShell* pWrtShell = pDocShell->GetWrtShell();
+    if (!pWrtShell)
+        return false;
+
+    auto lcl_arg = [&rArguments](std::u16string_view rName) -> OUString {
+        if (auto it = rArguments.find(OUString(rName)); it != rArguments.end())
+            return it->second;
+        return OUString();
+    };
+
+    SfxWatermarkItem aItem;
+    aItem.SetText(lcl_arg(u"text"));
+
+    const OUString sFont = lcl_arg(u"font");
+    if (!sFont.isEmpty())
+        aItem.SetFont(sFont);
+
+    const OUString sAngle = lcl_arg(u"angle");
+    aItem.SetAngle(static_cast<sal_Int16>(std::clamp<sal_Int32>(
+        sAngle.isEmpty() ? 45 : o3tl::toInt32(sAngle), 0, 359)));
+
+    const OUString sTransparency = lcl_arg(u"transparency");
+    aItem.SetTransparency(static_cast<sal_Int16>(std::clamp<sal_Int32>(
+        sTransparency.isEmpty() ? 50 : o3tl::toInt32(sTransparency), 0, 100)));
+
+    const OUString sColor = lcl_arg(u"color");
+    if (!sColor.isEmpty())
+        // Color(sal_uInt32) is consteval in this tree (a compile-time-only
+        // ctor); the tagged one takes a runtime value.
+        aItem.SetColor(Color(ColorTransparency,
+                             static_cast<sal_uInt32>(o3tl::toInt32(sColor))));
+
+    // Scope: "page" limits the write to the page style the caret is on -
+    // the popover's "Only this page style". Anything else is the dialog's
+    // own behaviour (every page style).
+    //
+    // The style is resolved **here**, not passed in: the client would have
+    // to name it in the form `XNameAccess::getElementNames` returns, and a
+    // mismatch between that and `SwPageDesc::GetName` is silent (the loop
+    // skips every style and the write reports success). Resolving through
+    // the same `FillProgName` the read uses keeps the two sides in one form.
+    if (lcl_arg(u"scope") == u"page")
+    {
+        const SwPageDesc& rDesc
+            = pWrtShell->GetPageDesc(pWrtShell->GetCurPageDesc());
+        ProgName aProg;
+        SwStyleNameMapper::FillProgName(rDesc.GetName(), aProg,
+                                        SwGetPoolIdFromName::PageDesc);
+        pWrtShell->SetWatermark(aItem, aProg.toString());
+    }
+    else
+    {
+        pWrtShell->SetWatermark(aItem);
+    }
+    pWrtShell->SetModified();
+    return true;
+}
+
 void SwXTextDocument::getCommandValues(tools::JsonWriter& rJsonWriter, std::string_view rCommand)
 {
     using namespace std::string_view_literals;
@@ -1501,6 +2444,22 @@ void SwXTextDocument::getCommandValues(tools::JsonWriter& rJsonWriter, std::stri
     if (o3tl::starts_with(rCommand, ".uno:TextFormField"sv))
     {
         GetTextFormField(rJsonWriter, m_pDocShell, aMap);
+    }
+    else if (o3tl::starts_with(rCommand, ".inspire:GetSortContext"sv))
+    {
+        GetSortContext(rJsonWriter, m_pDocShell);
+    }
+    else if (o3tl::starts_with(rCommand, ".inspire:GetNumberFormat"sv))
+    {
+        GetNumberFormat(rJsonWriter, m_pDocShell);
+    }
+    else if (o3tl::starts_with(rCommand, ".inspire:GetFootnoteSettings"sv))
+    {
+        GetFootnoteSettings(rJsonWriter, m_pDocShell, aMap);
+    }
+    else if (o3tl::starts_with(rCommand, ".inspire:GetWatermark"sv))
+    {
+        GetWatermark(rJsonWriter, m_pDocShell);
     }
     else if (o3tl::starts_with(rCommand, ".uno:SetDocumentProperties"sv))
     {
@@ -1538,6 +2497,238 @@ void SwXTextDocument::getCommandValues(tools::JsonWriter& rJsonWriter, std::stri
     {
         GetLayout(rJsonWriter, m_pDocShell);
     }
+}
+
+/// Selects the whole paragraph the cursor sits in, minus its paragraph
+/// return, so a write can replace it.
+///
+/// Why this exists: `.inspire:InsertText` replaces a live selection, and a
+/// paragraph-scoped ask - "rewrite this sentence" typed with the cursor in the
+/// sentence - has no selection to replace. Without it the answer concatenated
+/// onto its own source. The caller selects first and the ordinary replace path
+/// below then stomps the selection, so the whole thing stays one REPLACE undo
+/// step: a selection is not an undo entry, so nothing extra lands on the stack.
+bool SelectCaretParagraph(SwWrtShell* pWrtShell)
+{
+    SwTextNode* pTextNode = pWrtShell->GetCursor()->GetPoint()->GetNode().GetTextNode();
+    if (!pTextNode)
+        return false;
+    // The node's text ends with the paragraph return; selecting it would let
+    // the replace swallow the break and join the next paragraph.
+    const sal_Int32 nLen = pTextNode->GetText().getLength() - 1;
+    if (nLen <= 0)
+        return false;   // an empty paragraph has nothing to replace
+    SwPaM aPam(*pTextNode, 0);
+    aPam.SetMark();
+    aPam.GetPoint()->Assign(*pTextNode, nLen);
+    pWrtShell->SetSelection(aPam);
+    return true;
+}
+
+/// Puts the text in a *new* paragraph below the one the cursor sits in,
+/// leaving that paragraph alone.
+///
+/// The other half of the choice every competitor ships - Word's "Insert below"
+/// and Docs' Insert - and it needs the engine because there is no `.uno:` for
+/// "split the paragraph here and write into the new one", and the caller cannot
+/// position a Writer cursor from the client. Collapsing to the paragraph end,
+/// splitting there and writing into the empty paragraph that follows is one
+/// INSERT bracket, so ⌘Z takes the whole thing back at once.
+///
+/// With a multi-paragraph selection this lands below the paragraph holding the
+/// selection's point, which is the honest reading of "below what I was looking
+/// at" and the same place the replace path would have written.
+bool InsertTextBelowParagraph(SwDocShell* pDocShell, const OUString& rText)
+{
+    SwWrtShell* pWrtShell = pDocShell->GetWrtShell();
+    if (!pWrtShell)
+        return false;
+    SwTextNode* pTextNode = pWrtShell->GetCursor()->GetPoint()->GetNode().GetTextNode();
+    if (!pTextNode)
+        return false;
+    const sal_Int32 nEnd = pTextNode->GetText().getLength() - 1;
+    if (nEnd < 0)
+        return false;
+
+    pWrtShell->SetSelection(SwPaM(*pTextNode, nEnd));
+    pWrtShell->StartUndo(SwUndoId::INSERT);
+    pWrtShell->SplitNode();
+    pWrtShell->Insert2(rText, /*bForceExpandHints*/ false);
+    if (pWrtShell->GetLayout())
+        pWrtShell->InvalidateWindows(pWrtShell->GetLayout()->getFrameArea());
+    pWrtShell->CallChgLnk();
+    pWrtShell->EndUndo(SwUndoId::INSERT);
+    return true;
+}
+
+/// Implements postInspireCommand(".inspire:InsertText?text=…").
+///
+/// The literal-string write every agent needs. There is no `.uno:` for "insert
+/// this string" - the existing shell methods are character/field/object inserts
+/// - so the route is a direct shell call, under one undo step.
+///
+/// Two branches, and the selection is what splits them. With one, this is the
+/// keyboard's own path: FN_INSERT_STRING goes SwWrtShell::InsertByWord ->
+/// Insert, which on HasSelection() brackets REPLACE, deletes the selection and
+/// inserts, so one ⌘Z reverses the whole replace and the undo entry reads
+/// "Replace … with …". Without one, it stays exactly the caret write this
+/// route has always been, under one INSERT bracket.
+///
+/// Why both rather than the one call this had: SwEditShell::Insert2 - the
+/// method used for both cases before - writes at every shell cursor and leaves
+/// a live selection standing. Insert2 does not stomp, Insert does, and the
+/// stomp is the difference between a rewrite and a concatenation: an AI
+/// "replace the selection" applied this way landed *after* the text it was
+/// meant to supplant.
+///
+/// Repaint goes through InvalidateWindows (not AddPaintRect) because that is
+/// what reaches the tiled canvas after a text mutation, exactly like the
+/// footnote delete routes above.
+///
+/// The `scope` parameter picks which of the three targets the write gets, and
+/// it is resolved before the branch below so every scope ends up going through
+/// the same replace-or-insert path - one command, one undo step, whichever
+/// target was asked for.
+bool InsertTextAtSelection(SwDocShell* pDocShell, const std::map<OUString, OUString>& rArguments)
+{
+    SwWrtShell* pWrtShell = pDocShell->GetWrtShell();
+    if (!pWrtShell)
+        return false;
+
+    auto it = rArguments.find(OUString::fromUtf8("text"));
+    if (it == rArguments.end() || it->second.isEmpty())
+        return false;
+    const OUString aText = it->second;
+
+    // `scope=paragraph` widens the target from "whatever is selected" to "the
+    // paragraph the cursor is in", which is what a paragraph-scoped ask was
+    // generated from. Selecting first means the replace path below is unchanged
+    // - and stays one undo step.
+    // `scope` names the target, because one command is asked to mean four
+    // different things. Absent (or `selection`) is the keyboard's behaviour:
+    // replace a live selection, else write at the caret. `paragraph` selects the
+    // caret paragraph first - a paragraph-scoped ask has no selection to
+    // replace. `caret` collapses the selection and inserts, which is what an
+    // additive action promises: without it, "insert the summary at the cursor"
+    // pressed while a paragraph was selected overwrote that paragraph. `below`
+    // leaves the source alone and writes into a new paragraph under it.
+    auto scope = rArguments.find(OUString::fromUtf8("scope"));
+    if (scope != rArguments.end())
+    {
+        if (scope->second == OUString::fromUtf8("paragraph"))
+        {
+            if (!SelectCaretParagraph(pWrtShell))
+                return false;
+        }
+        else if (scope->second == OUString::fromUtf8("caret"))
+        {
+            pWrtShell->ClearMark();
+        }
+        else if (scope->second == OUString::fromUtf8("below"))
+        {
+            // Owns its undo bracket and repaint, so it returns rather than
+            // falling through to the replace-or-insert path.
+            return InsertTextBelowParagraph(pDocShell, aText);
+        }
+    }
+
+    const auto repaint = [pWrtShell] {
+        if (pWrtShell->GetLayout())
+            pWrtShell->InvalidateWindows(pWrtShell->GetLayout()->getFrameArea());
+        pWrtShell->CallChgLnk();
+    };
+
+    if (pWrtShell->HasSelection())
+    {
+        // Owns its StartAllAction / StartUndo(REPLACE) / EndUndo / EndAllAction.
+        pWrtShell->Insert(aText);
+        repaint();
+    }
+    else
+    {
+        pWrtShell->StartUndo(SwUndoId::INSERT);
+        // Insert2 brackets its own StartAllAction/EndAllAction and writes at
+        // every shell cursor; the extra invalidation is what the tiled canvas
+        // needs.
+        pWrtShell->Insert2(aText, /*bForceExpandHints*/ false);
+        repaint();
+        pWrtShell->EndUndo(SwUndoId::INSERT);
+    }
+    return true;
+}
+
+bool SwXTextDocument::postInspireCommand(std::string_view rCommand)
+{
+    using namespace std::string_view_literals;
+
+    if (o3tl::starts_with(rCommand, ".inspire:SetFootnoteSettings"sv))
+    {
+        std::map<OUString, OUString> aMap
+            = KitHelper::parseCommandParameters(OUString::fromUtf8(rCommand));
+        return SetFootnoteSettings(m_pDocShell, aMap);
+    }
+
+    if (o3tl::starts_with(rCommand, ".inspire:DeleteFootnoteMark"sv))
+    {
+        std::map<OUString, OUString> aMap
+            = KitHelper::parseCommandParameters(OUString::fromUtf8(rCommand));
+        return DeleteFootnoteMark(m_pDocShell, aMap);
+    }
+
+    if (o3tl::starts_with(rCommand, ".inspire:DeleteAllFootnoteMarks"sv))
+    {
+        std::map<OUString, OUString> aMap
+            = KitHelper::parseCommandParameters(OUString::fromUtf8(rCommand));
+        return DeleteAllFootnoteMarks(m_pDocShell, aMap);
+    }
+
+    // The current-note routes: a mark's custom symbol and the footnote ⇄
+    // endnote conversion. Both are SwEditShell::SetCurFootnote, the call the
+    // engine's own insert dialog makes (insfnote.cxx Apply), so neither
+    // needs a new model path - only a reachable seam.
+    if (o3tl::starts_with(rCommand, ".inspire:SetFootnoteMark"sv))
+    {
+        std::map<OUString, OUString> aMap
+            = KitHelper::parseCommandParameters(OUString::fromUtf8(rCommand));
+        return SetFootnoteMark(m_pDocShell, aMap);
+    }
+
+    if (o3tl::starts_with(rCommand, ".inspire:SetFootnoteType"sv))
+    {
+        std::map<OUString, OUString> aMap
+            = KitHelper::parseCommandParameters(OUString::fromUtf8(rCommand));
+        return SetFootnoteType(m_pDocShell, aMap);
+    }
+
+    if (o3tl::starts_with(rCommand, ".inspire:Sort"sv))
+    {
+        std::map<OUString, OUString> aMap
+            = KitHelper::parseCommandParameters(OUString::fromUtf8(rCommand));
+        return ApplySort(m_pDocShell, aMap);
+    }
+
+    if (o3tl::starts_with(rCommand, ".inspire:SetNumberFormat"sv))
+    {
+        std::map<OUString, OUString> aMap
+            = KitHelper::parseCommandParameters(OUString::fromUtf8(rCommand));
+        return SetNumberFormat(m_pDocShell, aMap);
+    }
+
+    if (o3tl::starts_with(rCommand, ".inspire:SetWatermark"sv))
+    {
+        std::map<OUString, OUString> aMap
+            = KitHelper::parseCommandParameters(OUString::fromUtf8(rCommand));
+        return SetWatermark(m_pDocShell, aMap);
+    }
+
+    if (o3tl::starts_with(rCommand, ".inspire:InsertText"sv))
+    {
+        std::map<OUString, OUString> aMap
+            = KitHelper::parseCommandParameters(OUString::fromUtf8(rCommand));
+        return InsertTextAtSelection(m_pDocShell, aMap);
+    }
+
+    return false;
 }
 
 /* vim:set shiftwidth=4 softtabstop=4 expandtab: */
