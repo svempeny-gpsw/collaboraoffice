@@ -61,6 +61,11 @@
 #include <pam.hxx>
 #include <swwait.hxx>
 #include <unocrsr.hxx>
+#include <unocrsrhelper.hxx>
+#include <unobaseclass.hxx>
+#include <swundo.hxx>
+#include <IDocumentContentOperations.hxx>
+#include <IDocumentUndoRedo.hxx>
 #include <wrtsh.hxx>
 #include <txtrfmrk.hxx>
 #include <ndtxt.hxx>
@@ -2431,6 +2436,11 @@ bool SetWatermark(SwDocShell* pDocShell, const std::map<OUString, OUString>& rAr
     return true;
 }
 
+/// Implements getCommandValues(".inspire:GetParagraphText?paragraph=N").
+/// Forward-declared here; defined beside the span write it answers for.
+void GetParagraphText(tools::JsonWriter& rJsonWriter, SwDocShell* pDocShell,
+                      const std::map<OUString, OUString>& rArguments);
+
 void SwXTextDocument::getCommandValues(tools::JsonWriter& rJsonWriter, std::string_view rCommand)
 {
     using namespace std::string_view_literals;
@@ -2497,6 +2507,10 @@ void SwXTextDocument::getCommandValues(tools::JsonWriter& rJsonWriter, std::stri
     {
         GetLayout(rJsonWriter, m_pDocShell);
     }
+    else if (o3tl::starts_with(rCommand, ".inspire:GetParagraphText"sv))
+    {
+        GetParagraphText(rJsonWriter, m_pDocShell, aMap);
+    }
 }
 
 /// Selects the whole paragraph the cursor sits in, minus its paragraph
@@ -2522,6 +2536,175 @@ bool SelectCaretParagraph(SwWrtShell* pWrtShell)
     aPam.SetMark();
     aPam.GetPoint()->Assign(*pTextNode, nLen);
     pWrtShell->SetSelection(aPam);
+    return true;
+}
+
+/// Replaces one UTF-16 span inside the caret's paragraph, leaving every
+/// other run of that paragraph - and therefore its formatting - untouched.
+///
+/// Why this exists: whole-paragraph replacement (`scope=paragraph` +
+/// `SelectCaretParagraph`) is one REPLACE step but it discards the
+/// paragraph's mixed runs, hyperlinks, fields and anchors. A proofreader's
+/// correction touches a few characters and must not cost the rest.
+///
+/// `start` and `len` name the span in the paragraph's own UTF-16 units -
+/// the same units `.inspire:GetText` reports through `caretOffset`, and
+/// the units a `SwPaM` offsets a text node by. The caller has mapped them
+/// from the scan-time anchor through the corrections it already applied;
+/// the engine's only duty is to refuse a span that cannot be expressed
+/// exactly: out of bounds, or cutting a UTF-16 surrogate pair.
+///
+/// The replace goes through `SwWrtShell::Insert` on the fresh selection,
+/// so it lands as the same one-REPLACE undo step the paragraph write
+/// makes - the ownership walk sees nothing new.
+bool InsertSpanInCaretParagraph(SwWrtShell* pWrtShell,
+                                sal_Int32 nStart, sal_Int32 nLen)
+{
+    SwTextNode* pTextNode = pWrtShell->GetCursor()->GetPoint()->GetNode().GetTextNode();
+    if (!pTextNode)
+        return false;
+    // The node's text ends with the paragraph return; the replaceable span
+    // excludes it, exactly as SelectCaretParagraph bounds the paragraph.
+    const OUString aNodeText = pTextNode->GetText();
+    const sal_Int32 nTextLen = aNodeText.getLength() - 1;
+    if (nStart < 0 || nLen <= 0 || nStart > nTextLen || nLen > nTextLen - nStart)
+        return false;
+    // A span whose edge cuts a surrogate pair cannot be expressed in
+    // whole characters; writing half of an emoji is not a correction.
+    const auto bHighSurrogate = [](sal_Unicode c) {
+        return c >= 0xD800 && c <= 0xDBFF;
+    };
+    if ((nStart > 0 && bHighSurrogate(aNodeText[nStart - 1]))
+        || bHighSurrogate(aNodeText[nStart + nLen - 1]))
+        return false;
+    SwPaM aPam(*pTextNode, nStart);
+    aPam.SetMark();
+    aPam.GetPoint()->Assign(*pTextNode, nStart + nLen);
+    pWrtShell->SetSelection(aPam);
+    return true;
+}
+
+/// The Nth body paragraph as a text node, counted in node order.
+///
+/// Why address by count rather than by the view caret: the caret walk this
+/// replaces (a `GoToNextPara` hop per correction, in the client) moved what
+/// the user was reading on every write. The body text nodes in array order
+/// are the same paragraphs the `.txt` export reports lines for (plain body
+/// prose - the scan's target), so an index names one paragraph to both the
+/// read (`GetParagraphText`) and the write (`InsertSpanInParagraph`) here,
+/// and the caller proves identity by text before writing: a document whose
+/// node walk disagrees with its export (tables, frames) reads back a
+/// different paragraph text than the caller approved, and the write is
+/// refused - never mis-aimed.
+///
+/// Returns nullptr when `nIndex` is past the body. Content nodes that are
+/// not text (an inline graphic) are not paragraphs and are not counted.
+static SwTextNode* lcl_nthBodyTextNode(SwDoc& rDoc, sal_Int32 nIndex)
+{
+    if (nIndex < 0)
+        return nullptr;
+    SwNodeIndex aIdx(rDoc.GetNodes(), rDoc.GetNodes().GetEndOfExtras().GetIndex());
+    sal_Int32 nSeen = -1;
+    SwContentNode* pNode = SwNodes::GoNext(&aIdx);
+    while (pNode)
+    {
+        if (SwTextNode* pTextNode = pNode->GetTextNode())
+        {
+            if (++nSeen == nIndex)
+                return pTextNode;
+        }
+        pNode = SwNodes::GoNext(&aIdx);
+    }
+    return nullptr;
+}
+
+/// Implements getCommandValues(".inspire:GetParagraphText?paragraph=N").
+///
+/// The cursor-free paragraph read the apply path proves identity with: the
+/// Nth body paragraph's text, read off its own node, without moving the
+/// view caret. `text` is the paragraph's own string (the trailing
+/// paragraph return excluded, as the span write bounds it), so it compares
+/// directly against the export line the scan anchored. Silence is never an
+/// answer: an out-of-range index says `found: false`, so the caller can
+/// tell "no such paragraph" from "empty paragraph" - and from a build that
+/// never answers the command at all.
+void GetParagraphText(tools::JsonWriter& rJsonWriter, SwDocShell* pDocShell,
+                      const std::map<OUString, OUString>& rArguments)
+{
+    auto paragraphIt = rArguments.find(OUString::fromUtf8("paragraph"));
+    const sal_Int32 nParagraph
+        = paragraphIt == rArguments.end() ? -1 : paragraphIt->second.toInt32();
+    rJsonWriter.put("paragraphIndex", nParagraph);
+    SwDoc* pDoc = pDocShell ? pDocShell->GetDoc() : nullptr;
+    SwTextNode* pTextNode = pDoc ? lcl_nthBodyTextNode(*pDoc, nParagraph) : nullptr;
+    if (!pTextNode)
+    {
+        rJsonWriter.put("found", false);
+        return;
+    }
+    rJsonWriter.put("found", true);
+    const OUString aNodeText = pTextNode->GetText();
+    rJsonWriter.put("text", aNodeText.copy(0, aNodeText.getLength() - 1));
+}
+
+/// Replaces one UTF-16 span inside the Nth body paragraph, without moving
+/// the view caret.
+///
+/// The model-level half of the caret-relative `InsertSpanInCaretParagraph`:
+/// the same span validation and the same one-REPLACE undo step, but the
+/// target is resolved by count and the replace goes through a private
+/// `SwPaM` - `SwXTextRange::DeleteAndInsert`'s own surgery (`DeleteAndJoin`
+/// + `DocInsertStringSplitCR`, under one undo bracket) - so the user's
+/// caret, selection and scroll position never move. That is what lets Apply
+/// All correct a document without the caret sweeping through it; the client
+/// moves the caret to the last change once, at the end.
+///
+/// `start`/`len` are the paragraph's own UTF-16 units, exactly as the
+/// caret-relative variant names them; a span that cannot be expressed
+/// exactly (out of bounds, or cutting a UTF-16 surrogate pair) is refused,
+/// not clamped.
+bool InsertSpanInParagraph(SwDocShell* pDocShell,
+                           sal_Int32 nParagraph, sal_Int32 nStart, sal_Int32 nLen,
+                           const OUString& rText)
+{
+    SwDoc* pDoc = pDocShell ? pDocShell->GetDoc() : nullptr;
+    if (!pDoc)
+        return false;
+    SwTextNode* pTextNode = lcl_nthBodyTextNode(*pDoc, nParagraph);
+    if (!pTextNode)
+        return false;
+    const OUString aNodeText = pTextNode->GetText();
+    const sal_Int32 nTextLen = aNodeText.getLength() - 1;
+    if (nStart < 0 || nLen <= 0 || nStart > nTextLen || nLen > nTextLen - nStart)
+        return false;
+    const auto bHighSurrogate = [](sal_Unicode c) {
+        return c >= 0xD800 && c <= 0xDBFF;
+    };
+    if ((nStart > 0 && bHighSurrogate(aNodeText[nStart - 1]))
+        || bHighSurrogate(aNodeText[nStart + nLen - 1]))
+        return false;
+
+    SwPaM aPam(*pTextNode, nStart);
+    aPam.SetMark();
+    aPam.GetPoint()->Assign(*pTextNode, nStart + nLen);
+
+    UnoActionContext aAction(pDoc);
+    pDoc->GetIDocumentUndoRedo().StartUndo(SwUndoId::REPLACE, nullptr);
+    if (aPam.HasMark())
+    {
+        pDoc->getIDocumentContentOperations().DeleteAndJoin(
+            aPam, SwDeleteFlags::ArtificialSelection);
+    }
+    SwUnoCursorHelper::DocInsertStringSplitCR(*pDoc, aPam, rText,
+                                              /*bForceExpandHints*/ false);
+    pDoc->GetIDocumentUndoRedo().EndUndo(SwUndoId::REPLACE, nullptr);
+
+    if (SwWrtShell* pWrtShell = pDocShell->GetWrtShell())
+    {
+        if (pWrtShell->GetLayout())
+            pWrtShell->InvalidateWindows(pWrtShell->GetLayout()->getFrameArea());
+        pWrtShell->CallChgLnk();
+    }
     return true;
 }
 
@@ -2600,6 +2783,25 @@ bool InsertTextAtSelection(SwDocShell* pDocShell, const std::map<OUString, OUStr
         return false;
     const OUString aText = it->second;
 
+    // `paragraph` + `start`/`len` address the span inside the Nth body
+    // paragraph directly, without selecting anything on the view: the
+    // apply path never moves the user's caret. It is the span write only;
+    // without the span it is not a valid target and falls through to the
+    // caret-relative behaviours below. Resolved here, before the scope
+    // selection, so an addressed write never selects the caret paragraph.
+    {
+        auto paragraphIt = rArguments.find(OUString::fromUtf8("paragraph"));
+        auto startIt = rArguments.find(OUString::fromUtf8("start"));
+        auto lenIt = rArguments.find(OUString::fromUtf8("len"));
+        if (paragraphIt != rArguments.end() && startIt != rArguments.end()
+            && lenIt != rArguments.end())
+        {
+            return InsertSpanInParagraph(pDocShell, paragraphIt->second.toInt32(),
+                                         startIt->second.toInt32(),
+                                         lenIt->second.toInt32(), aText);
+        }
+    }
+
     // `scope=paragraph` widens the target from "whatever is selected" to "the
     // paragraph the cursor is in", which is what a paragraph-scoped ask was
     // generated from. Selecting first means the replace path below is unchanged
@@ -2637,6 +2839,20 @@ bool InsertTextAtSelection(SwDocShell* pDocShell, const std::map<OUString, OUStr
             pWrtShell->InvalidateWindows(pWrtShell->GetLayout()->getFrameArea());
         pWrtShell->CallChgLnk();
     };
+
+    // `start`/`len` name a UTF-16 span inside the caret paragraph: the
+    // range-safe correction write. Both must be present, and the target is
+    // selected here so the ordinary replace path below carries it - one
+    // command, one undo step, untouched runs kept.
+    auto startIt = rArguments.find(OUString::fromUtf8("start"));
+    auto lenIt = rArguments.find(OUString::fromUtf8("len"));
+    if (startIt != rArguments.end() && lenIt != rArguments.end())
+    {
+        const sal_Int32 nStart = startIt->second.toInt32();
+        const sal_Int32 nLen = lenIt->second.toInt32();
+        if (!InsertSpanInCaretParagraph(pWrtShell, nStart, nLen))
+            return false;
+    }
 
     if (pWrtShell->HasSelection())
     {

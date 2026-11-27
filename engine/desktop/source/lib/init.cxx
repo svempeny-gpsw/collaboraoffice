@@ -6166,6 +6166,11 @@ static char* lcl_getText(SfxViewShell* pShell)
         aJson.put("isSelection", bHasSelection);
         aJson.put("paragraphIndex", static_cast<sal_Int64>(nParagraphIndex));
         aJson.put("caretOffset", static_cast<sal_Int64>(nCaretOffset));
+        // The engine accepts `.inspire:InsertText` with a paragraph-relative
+        // `start`/`len` UTF-16 span (the proofreader's range write). The
+        // client reads this stamp to prove the capability before it ever
+        // sends a span write; an older build simply omits the field.
+        aJson.put("rangeInsert", true);
         return convertOString(aJson.finishAndGetAsOString());
     }
     catch (const uno::Exception&)
@@ -8930,7 +8935,8 @@ static char* doc_getCommandValues(COKitDocument* pThis, const char* pCommand)
         return lcl_getLineNumbering(lcl_getDocumentViewShell(pThis));
     }
     else if (aCommand.rfind(".inspire:GetRange", 0) == 0
-             || aCommand.rfind(".inspire:GetSolverResult", 0) == 0)
+             || aCommand.rfind(".inspire:GetSolverResult", 0) == 0
+             || aCommand.rfind(".inspire:GetParagraphText", 0) == 0)
     {
         // The Calc reads that live in ScModelObj::getCommandValues. They
         // cannot take the supportsCommand dispatch below: INetURLObject
