@@ -2701,6 +2701,14 @@ bool InsertSpanInParagraph(SwDocShell* pDocShell,
 
     if (SwWrtShell* pWrtShell = pDocShell->GetWrtShell())
     {
+        // A doc-level write does not mark the shell the way a keyboard edit
+        // does: without this, `.uno:ModifiedStatus` never reports true, so
+        // the app's change count never moves and closing the window after an
+        // applied correction discards the edit without a save prompt — while
+        // Save, which trusts the same status, sees a clean document. The
+        // watermark and sort routes below call SetModified for the same
+        // reason; the span write is the one that was missing it.
+        pWrtShell->SetModified();
         if (pWrtShell->GetLayout())
             pWrtShell->InvalidateWindows(pWrtShell->GetLayout()->getFrameArea());
         pWrtShell->CallChgLnk();
