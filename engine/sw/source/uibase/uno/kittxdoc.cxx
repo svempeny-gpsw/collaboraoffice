@@ -2527,9 +2527,12 @@ bool SelectCaretParagraph(SwWrtShell* pWrtShell)
     SwTextNode* pTextNode = pWrtShell->GetCursor()->GetPoint()->GetNode().GetTextNode();
     if (!pTextNode)
         return false;
-    // The node's text ends with the paragraph return; selecting it would let
-    // the replace swallow the break and join the next paragraph.
-    const sal_Int32 nLen = pTextNode->GetText().getLength() - 1;
+    // The node's text IS the paragraph: Writer stores the paragraph break
+    // as the node boundary, not as a trailing character (the .txt export
+    // writes this string verbatim followed by one line end, which proves
+    // it). Select the whole of it; a selection cannot swallow a break
+    // that is not in the string.
+    const sal_Int32 nLen = pTextNode->GetText().getLength();
     if (nLen <= 0)
         return false;   // an empty paragraph has nothing to replace
     SwPaM aPam(*pTextNode, 0);
@@ -2563,10 +2566,10 @@ bool InsertSpanInCaretParagraph(SwWrtShell* pWrtShell,
     SwTextNode* pTextNode = pWrtShell->GetCursor()->GetPoint()->GetNode().GetTextNode();
     if (!pTextNode)
         return false;
-    // The node's text ends with the paragraph return; the replaceable span
-    // excludes it, exactly as SelectCaretParagraph bounds the paragraph.
+    // The node's text is the whole paragraph (see SelectCaretParagraph):
+    // every offset in it is replaceable, including the last character.
     const OUString aNodeText = pTextNode->GetText();
-    const sal_Int32 nTextLen = aNodeText.getLength() - 1;
+    const sal_Int32 nTextLen = aNodeText.getLength();
     if (nStart < 0 || nLen <= 0 || nStart > nTextLen || nLen > nTextLen - nStart)
         return false;
     // A span whose edge cuts a surrogate pair cannot be expressed in
@@ -2622,9 +2625,10 @@ static SwTextNode* lcl_nthBodyTextNode(SwDoc& rDoc, sal_Int32 nIndex)
 ///
 /// The cursor-free paragraph read the apply path proves identity with: the
 /// Nth body paragraph's text, read off its own node, without moving the
-/// view caret. `text` is the paragraph's own string (the trailing
-/// paragraph return excluded, as the span write bounds it), so it compares
-/// directly against the export line the scan anchored. Silence is never an
+/// view caret. `text` is the paragraph's own string, whole (see
+/// SelectCaretParagraph on why there is no trailing return to strip), so
+/// it compares directly against the export line the scan anchored.
+/// Silence is never an
 /// answer: an out-of-range index says `found: false`, so the caller can
 /// tell "no such paragraph" from "empty paragraph" - and from a build that
 /// never answers the command at all.
@@ -2644,7 +2648,10 @@ void GetParagraphText(tools::JsonWriter& rJsonWriter, SwDocShell* pDocShell,
     }
     rJsonWriter.put("found", true);
     const OUString aNodeText = pTextNode->GetText();
-    rJsonWriter.put("text", aNodeText.copy(0, aNodeText.getLength() - 1));
+    // The paragraph's own string, whole: there is no trailing paragraph
+    // return to strip (see SelectCaretParagraph), so this compares
+    // directly against the export line the scan anchored.
+    rJsonWriter.put("text", aNodeText);
 }
 
 /// Replaces one UTF-16 span inside the Nth body paragraph, without moving
@@ -2673,8 +2680,10 @@ bool InsertSpanInParagraph(SwDocShell* pDocShell,
     SwTextNode* pTextNode = lcl_nthBodyTextNode(*pDoc, nParagraph);
     if (!pTextNode)
         return false;
+    // The node's text is the whole paragraph (see SelectCaretParagraph);
+    // a span may run to its very end.
     const OUString aNodeText = pTextNode->GetText();
-    const sal_Int32 nTextLen = aNodeText.getLength() - 1;
+    const sal_Int32 nTextLen = aNodeText.getLength();
     if (nStart < 0 || nLen <= 0 || nStart > nTextLen || nLen > nTextLen - nStart)
         return false;
     const auto bHighSurrogate = [](sal_Unicode c) {
@@ -2699,16 +2708,18 @@ bool InsertSpanInParagraph(SwDocShell* pDocShell,
                                               /*bForceExpandHints*/ false);
     pDoc->GetIDocumentUndoRedo().EndUndo(SwUndoId::REPLACE, nullptr);
 
+    // A doc-level write does not mark the document the way a keyboard edit
+    // does: without this, `.uno:ModifiedStatus` never reports true, so the
+    // app's change count never moves and closing the window after an
+    // applied correction discards the edit without a save prompt — while
+    // Save, which trusts the same status, sees a clean document. The
+    // watermark and sort routes below call SetModified for the same
+    // reason; the span write is the one that was missing it. Marked on
+    // the doc shell rather than the view shell so it lands even when no
+    // view shell is attached yet.
+    pDocShell->SetModified();
     if (SwWrtShell* pWrtShell = pDocShell->GetWrtShell())
     {
-        // A doc-level write does not mark the shell the way a keyboard edit
-        // does: without this, `.uno:ModifiedStatus` never reports true, so
-        // the app's change count never moves and closing the window after an
-        // applied correction discards the edit without a save prompt — while
-        // Save, which trusts the same status, sees a clean document. The
-        // watermark and sort routes below call SetModified for the same
-        // reason; the span write is the one that was missing it.
-        pWrtShell->SetModified();
         if (pWrtShell->GetLayout())
             pWrtShell->InvalidateWindows(pWrtShell->GetLayout()->getFrameArea());
         pWrtShell->CallChgLnk();
@@ -2737,7 +2748,10 @@ bool InsertTextBelowParagraph(SwDocShell* pDocShell, const OUString& rText)
     SwTextNode* pTextNode = pWrtShell->GetCursor()->GetPoint()->GetNode().GetTextNode();
     if (!pTextNode)
         return false;
-    const sal_Int32 nEnd = pTextNode->GetText().getLength() - 1;
+    // The paragraph's end position: the full text length (see
+    // SelectCaretParagraph). Splitting here puts the new paragraph below
+    // the whole of this one, not below all but its last character.
+    const sal_Int32 nEnd = pTextNode->GetText().getLength();
     if (nEnd < 0)
         return false;
 
