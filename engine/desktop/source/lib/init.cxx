@@ -118,13 +118,18 @@
 #include <com/sun/star/connection/XConnection.hpp>
 #include <com/sun/star/document/MacroExecMode.hpp>
 #include <com/sun/star/beans/Property.hpp>
+#include <com/sun/star/beans/PropertyAttribute.hpp>
 #include <com/sun/star/beans/UnknownPropertyException.hpp>
+#include <com/sun/star/beans/XPropertyContainer.hpp>
 #include <com/sun/star/beans/XPropertySet.hpp>
 #include <com/sun/star/beans/XPropertySetInfo.hpp>
 #include <com/sun/star/beans/PropertyValue.hpp>
 #include <com/sun/star/container/XNameAccess.hpp>
+#include <com/sun/star/document/XDocumentProperties.hpp>
+#include <com/sun/star/document/XDocumentPropertiesSupplier.hpp>
 #include <com/sun/star/document/XTypeDetection.hpp>
 #include <com/sun/star/frame/XController.hpp>
+#include <com/sun/star/util/XModifiable.hpp>
 #include <com/sun/star/table/BorderLine2.hpp>
 #include <com/sun/star/table/ShadowFormat.hpp>
 #include <com/sun/star/text/XTextViewCursorSupplier.hpp>
@@ -7108,6 +7113,294 @@ static bool lcl_applyLineNumberingWrite(const char* pArguments, SfxViewShell* pS
 } // namespace (Inspire direct character attributes)
 } // extern "C++"
 
+namespace {
+
+/// The Inspire document-properties route: a narrow, typed read/write of the
+/// live document's **user-defined** document properties, for the payload
+/// ManuScript stores per document (`ManuscriptDocumentNotes`). This is
+/// deliberately module-agnostic - unlike the sw-owned inspire reads, the
+/// properties live on the model's `XDocumentProperties`
+/// (`XDocumentPropertiesSupplier::getDocumentProperties()` →
+/// `getUserDefinedProperties()`), the same object the File ▸ Properties
+/// dialog's user-defined page edits and the ODF/OOXML export filters
+/// persist, so one implementation serves Writer, Calc and Impress.
+///
+/// The document reference is `LibLODocument_Impl::mxComponent` - the exact
+/// model this COKitDocument wraps - never a cached view shell, so there is
+/// no stale-reference window across document teardown.
+///
+/// Wire contract (all JSON, all answered, never a throw onto the kit
+/// thread):
+///
+///   read   getCommandValues(".inspire:GetDocumentProperty?name=<percent-encoded>")
+///          → {"commandName":…, "found":true|false, "type":"string"…,
+///             "value":…}  found:false is a *genuine missing* property;
+///          an empty string value is found:true with an empty value.
+///          A non-string property answers found:true with its UNO type
+///          name and `"supported":false` - the caller refuses to read
+///          bytes it did not write rather than mis-decode them.
+///   write  postUnoCommand(".inspire:SetDocumentProperty",
+///                         {"name":…, "value":…})
+///          Creates the property (REMOVABLE, the attribute the native
+///          dialog's own adds use) or updates it - updating a property
+///          that is not a string is refused, never a silent type change.
+///   remove postUnoCommand(".inspire:RemoveDocumentProperty", {"name":…})
+///          Removes exactly the named property; absent or non-removable
+///          properties are a reported failure, not a silent success.
+///
+/// Every successful write marks the document modified
+/// (`XModifiable::setModified`) so the normal save lifecycle persists it -
+/// a property-set alone does not, the same finding the sw span-write's
+/// missing SetModified was (bf8696178). Results ride the ordinary
+/// `UNO_COMMAND_RESULT` callback (`lcl_reportSaveResult`).
+
+/// Resolve the live document's user-defined properties, or null.
+static uno::Reference<beans::XPropertySet> lcl_getUserDefinedProperties(
+    const LibLODocument_Impl* pDocument)
+{
+    if (!pDocument || !pDocument->mxComponent)
+        return nullptr;
+    try
+    {
+        uno::Reference<css::document::XDocumentPropertiesSupplier> xSupplier(
+            pDocument->mxComponent, uno::UNO_QUERY);
+        if (!xSupplier)
+            return nullptr;
+        uno::Reference<css::document::XDocumentProperties> xDocProps
+            = xSupplier->getDocumentProperties();
+        if (!xDocProps)
+            return nullptr;
+        // This tree's userDefinedProperties() hands out the container
+        // interface; the property-set view of the same bag is what every
+        // caller here wants (the same query the properties dialog does).
+        return uno::Reference<beans::XPropertySet>(xDocProps->getUserDefinedProperties(),
+                                                   uno::UNO_QUERY);
+    }
+    catch (const uno::Exception&)
+    {
+        return nullptr;
+    }
+}
+
+/// The named property, decoded from the read command's query. Empty on a
+/// malformed query - the caller answers "not found with an error", never
+/// a guess.
+static OUString lcl_documentPropertyName(std::string_view aCommand)
+{
+    static constexpr std::string_view aQuery("?name=");
+    const auto nQuery = aCommand.find(aQuery);
+    if (nQuery == std::string_view::npos)
+        return OUString();
+    const std::string_view aEncoded = aCommand.substr(nQuery + aQuery.size());
+    if (aEncoded.empty())
+        return OUString();
+    const OUString aDecoded = ::rtl::Uri::decode(
+        OStringToOUString(OString(aEncoded.data(), aEncoded.size()),
+                          RTL_TEXTENCODING_UTF8),
+        rtl_UriDecodeStrict, RTL_TEXTENCODING_UTF8);
+    // A strict decode that fails answers empty - an encoded byte sequence
+    // the engine itself cannot read back is not a name to act on.
+    return aDecoded;
+}
+
+/// The `.inspire:GetDocumentProperty` read.
+static char* lcl_getDocumentProperty(COKitDocument* pThis, std::string_view aCommand)
+{
+    tools::JsonWriter aJsonWriter;
+    aJsonWriter.put("commandName", ".inspire:GetDocumentProperty");
+
+    const OUString aName = lcl_documentPropertyName(aCommand);
+    if (aName.isEmpty())
+    {
+        aJsonWriter.put("found", false);
+        aJsonWriter.put("error", "missing or malformed property name");
+        return convertOString(aJsonWriter.finishAndGetAsOString());
+    }
+
+    LibLODocument_Impl* pDocument = static_cast<LibLODocument_Impl*>(pThis);
+    const uno::Reference<beans::XPropertySet> xProps = lcl_getUserDefinedProperties(pDocument);
+    if (!xProps)
+    {
+        // A document without a user-defined property set (no model) has no
+        // property to find; that is a state, not a crash.
+        aJsonWriter.put("found", false);
+        aJsonWriter.put("error", "document has no user-defined properties");
+        return convertOString(aJsonWriter.finishAndGetAsOString());
+    }
+
+    try
+    {
+        const cpo::uno::Any aAny = xProps->getPropertyValue(aName);
+        aJsonWriter.put("found", true);
+        OUString aValue;
+        if (aAny >>= aValue)
+        {
+            aJsonWriter.put("type", "string");
+            aJsonWriter.put("value", aValue);
+        }
+        else
+        {
+            // A property another tool created with a different type is
+            // reported honestly: the caller reads strings only, and a
+            // silent reinterpretation would fabricate data.
+            aJsonWriter.put("type", aAny.getValueTypeName());
+            aJsonWriter.put("supported", false);
+        }
+    }
+    catch (const css::beans::UnknownPropertyException&)
+    {
+        // Genuinely absent - distinct from an empty value.
+        aJsonWriter.put("found", false);
+    }
+    catch (const uno::Exception&)
+    {
+        aJsonWriter.put("found", false);
+        aJsonWriter.put("error", "property read failed");
+    }
+    return convertOString(aJsonWriter.finishAndGetAsOString());
+}
+
+/// Parse the write/remove argument JSON (`name`, and for the set also
+/// `value`; both strings). False on anything else - the write is refused,
+/// never guessed.
+static bool lcl_documentPropertyArguments(const char* pArguments, OUString& rName,
+                                          OUString* pValue)
+{
+    if (!pArguments)
+        return false;
+    boost::property_tree::ptree aTree;
+    try
+    {
+        std::stringstream aStream(pArguments);
+        boost::property_tree::read_json(aStream, aTree);
+    }
+    catch (const std::exception&)
+    {
+        SAL_WARN("kit", "Inspire document property: unparseable argument JSON");
+        return false;
+    }
+    const auto aName = aTree.get_optional<std::string>("name");
+    if (!aName || aName->empty())
+        return false;
+    rName = OStringToOUString(OString(*aName), RTL_TEXTENCODING_UTF8);
+    if (pValue)
+    {
+        const auto aValue = aTree.get_optional<std::string>("value");
+        if (!aValue)
+            return false;
+        *pValue = OStringToOUString(OString(*aValue), RTL_TEXTENCODING_UTF8);
+    }
+    return true;
+}
+
+/// The `.inspire:SetDocumentProperty` write: create or update the named
+/// user-defined property as a string, then mark the document modified.
+static bool lcl_setDocumentProperty(const char* pArguments, LibLODocument_Impl* pDocument)
+{
+    OUString aName;
+    OUString aValue;
+    if (!lcl_documentPropertyArguments(pArguments, aName, &aValue))
+        return false;
+
+    const uno::Reference<beans::XPropertySet> xProps = lcl_getUserDefinedProperties(pDocument);
+    if (!xProps)
+        return false;
+
+    try
+    {
+        const uno::Reference<beans::XPropertySetInfo> xInfo = xProps->getPropertySetInfo();
+        if (xInfo && xInfo->hasPropertyByName(aName))
+        {
+            // An existing property of another type is never silently
+            // re-typed: the write is refused and the caller reports it.
+            const cpo::uno::Any aCurrent = xProps->getPropertyValue(aName);
+            OUString aExisting;
+            if (!(aCurrent >>= aExisting))
+                return false;
+            xProps->setPropertyValue(aName, cpo::uno::Any(aValue));
+        }
+        else
+        {
+            const uno::Reference<beans::XPropertyContainer> xContainer(xProps, uno::UNO_QUERY);
+            if (!xContainer)
+                return false;
+            // REMOVABLE: the same attribute the user-defined-properties
+            // dialog adds with, so the property the app created stays one
+            // the dialog can also remove.
+            xContainer->addProperty(aName, beans::PropertyAttribute::REMOVABLE,
+                                    cpo::uno::Any(aValue));
+        }
+    }
+    catch (const uno::Exception&)
+    {
+        return false;
+    }
+
+    // A property write does not mark the document by itself; without this
+    // the normal save lifecycle sees a clean document and the note edit is
+    // silently dropped on close (the sw span-write finding, at the model
+    // level).
+    uno::Reference<css::util::XModifiable> xModified(pDocument->mxComponent, uno::UNO_QUERY);
+    if (!xModified)
+        return false;
+    try
+    {
+        xModified->setModified(true);
+    }
+    catch (const uno::Exception&)
+    {
+        return false;
+    }
+    return true;
+}
+
+/// The `.inspire:RemoveDocumentProperty` write: remove exactly the named
+/// property, then mark the document modified. Absent and non-removable
+/// properties are failures, not silent successes.
+static bool lcl_removeDocumentProperty(const char* pArguments, LibLODocument_Impl* pDocument)
+{
+    OUString aName;
+    if (!lcl_documentPropertyArguments(pArguments, aName, nullptr))
+        return false;
+
+    const uno::Reference<beans::XPropertySet> xProps = lcl_getUserDefinedProperties(pDocument);
+    if (!xProps)
+        return false;
+
+    try
+    {
+        const uno::Reference<beans::XPropertySetInfo> xInfo = xProps->getPropertySetInfo();
+        if (!xInfo || !xInfo->hasPropertyByName(aName))
+            return false;
+        const css::beans::Property aProperty = xInfo->getPropertyByName(aName);
+        if (!(aProperty.Attributes & css::beans::PropertyAttribute::REMOVABLE))
+            return false;
+        const uno::Reference<beans::XPropertyContainer> xContainer(xProps, uno::UNO_QUERY);
+        if (!xContainer)
+            return false;
+        xContainer->removeProperty(aName);
+    }
+    catch (const uno::Exception&)
+    {
+        return false;
+    }
+
+    uno::Reference<css::util::XModifiable> xModified(pDocument->mxComponent, uno::UNO_QUERY);
+    if (!xModified)
+        return false;
+    try
+    {
+        xModified->setModified(true);
+    }
+    catch (const uno::Exception&)
+    {
+        return false;
+    }
+    return true;
+}
+
+} // namespace (Inspire document properties)
+
 static void doc_postUnoCommand(COKitDocument* pThis, const char* pCommand, const char* pArguments, bool bNotifyWhenFinished)
 {
     comphelper::ProfileZone aZone("doc_postUnoCommand");
@@ -7184,6 +7477,31 @@ static void doc_postUnoCommand(COKitDocument* pThis, const char* pCommand, const
         tools::JsonWriter aJson;
         aJson.put("commandName", pCommand);
         aJson.put("success", bWritten);
+        lcl_reportSaveResult(pDocument, nView, aJson.finishAndGetAsOString());
+        return;
+    }
+
+    // The document-properties writes: module-agnostic (they run on the
+    // model's XDocumentProperties, not on any sw/sc/sd view), so they are
+    // answered here rather than forwarded to a module. The result always
+    // reports - a refused write reaches the app as success:false, never as
+    // silence the caller would have to read as success.
+    if (aCommand == ".inspire:SetDocumentProperty")
+    {
+        const bool bWritten = lcl_setDocumentProperty(pArguments, pDocument);
+        tools::JsonWriter aJson;
+        aJson.put("commandName", pCommand);
+        aJson.put("success", bWritten);
+        lcl_reportSaveResult(pDocument, nView, aJson.finishAndGetAsOString());
+        return;
+    }
+
+    if (aCommand == ".inspire:RemoveDocumentProperty")
+    {
+        const bool bRemoved = lcl_removeDocumentProperty(pArguments, pDocument);
+        tools::JsonWriter aJson;
+        aJson.put("commandName", pCommand);
+        aJson.put("success", bRemoved);
         lcl_reportSaveResult(pDocument, nView, aJson.finishAndGetAsOString());
         return;
     }
@@ -8933,6 +9251,15 @@ static char* doc_getCommandValues(COKitDocument* pThis, const char* pCommand)
     else if (aCommand == ".inspire:GetLineNumbering")
     {
         return lcl_getLineNumbering(lcl_getDocumentViewShell(pThis));
+    }
+    else if (aCommand.rfind(".inspire:GetDocumentProperty", 0) == 0)
+    {
+        // The module-agnostic user-defined-property read: answered here
+        // like the Calc reads above (the `.inspire:` pseudo-scheme cannot
+        // reach the supportsCommand dispatch), but implemented against the
+        // model this COKitDocument wraps, so Writer, Calc and Impress all
+        // take the same path.
+        return lcl_getDocumentProperty(pThis, aCommand);
     }
     else if (aCommand.rfind(".inspire:GetRange", 0) == 0
              || aCommand.rfind(".inspire:GetSolverResult", 0) == 0
