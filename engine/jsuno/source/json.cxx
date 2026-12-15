@@ -93,15 +93,38 @@ void appendJsonString(OStringBuffer& buf, std::u16string_view s)
 bool isJsonWS(sal_Unicode c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
 
 // Parse `json` as a number of type T (range-checked, must be a complete in-range token);
-// returns std::nullopt otherwise:
+// returns std::nullopt otherwise.
+//
+// std::from_chars for floating point is unavailable below macOS 26 (the
+// deployment target this engine builds against), so the T=float/double
+// instantiations are implemented over strtod, which covers the same grammar
+// for the JSON number tokens this parser accepts. The integral
+// instantiation keeps std::from_chars, which is available here.
 template <typename T> std::optional<T> parseJsonNumberAs(OUString const& json)
 {
     auto const utf8 = json.toUtf8();
     T value;
-    auto const[p, ec] = std::from_chars(utf8.getStr(), utf8.getStr() + utf8.getLength(), value);
-    if (ec != std::errc{} || p != utf8.getStr() + utf8.getLength())
+    if constexpr (std::is_integral_v<T>)
     {
-        return std::nullopt;
+        auto const[p, ec] = std::from_chars(utf8.getStr(), utf8.getStr() + utf8.getLength(), value);
+        if (ec != std::errc{} || p != utf8.getStr() + utf8.getLength())
+        {
+            return std::nullopt;
+        }
+    }
+    else
+    {
+        std::string const raw(utf8.getStr(), size_t(utf8.getLength()));
+        char* end = nullptr;
+        errno = 0;
+        double const parsed = std::strtod(raw.c_str(), &end);
+        if (end != raw.c_str() + raw.size() || errno == ERANGE
+            || parsed < double(std::numeric_limits<T>::lowest())
+            || parsed > double(std::numeric_limits<T>::max()))
+        {
+            return std::nullopt;
+        }
+        value = T(parsed);
     }
     return value;
 }
