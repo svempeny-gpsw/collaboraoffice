@@ -117,6 +117,7 @@ $(eval $(call gb_Library_add_exception_objects,comphelper,\
     comphelper/source/misc/interaction \
     comphelper/source/misc/legacyunoapinotice \
     comphelper/source/misc/logging \
+    comphelper/source/misc/activationregistry \
     comphelper/source/misc/kit \
     comphelper/source/misc/mimeconfighelper \
     comphelper/source/misc/namedvaluecollection \

@@ -54,6 +54,10 @@
 #include <comphelper/kit.hxx>
 
 #include <sdpage.hxx>
+#include <unopage.hxx>
+#include <unomodel.hxx>
+#include <comphelper/activationregistry.hxx>
+#include <comphelper/servicehelper.hxx>
 
 /**
  * SdNavigatorWin - FloatingWindow
@@ -353,6 +357,18 @@ IMPL_LINK_NOARG(SdNavigatorWin, ClickObjectHdl, weld::TreeView&, bool)
                 if (!pDrawView)
                     return false;
 
+                // Phase 1b.1 activation binding for this shell; cleared
+                // below unless a page activation is recorded.
+                css::uno::Reference<css::uno::XInterface> xActivationModel;
+                css::uno::Reference<css::uno::XInterface> xActivationController;
+                if (pDocShell->GetModel())
+                    xActivationModel = css::uno::Reference<css::uno::XInterface>(
+                        pDocShell->GetModel(), css::uno::UNO_QUERY);
+                if (pViewShell->GetViewShellBase().GetController())
+                    xActivationController = css::uno::Reference<css::uno::XInterface>(
+                        pViewShell->GetViewShellBase().GetController(), css::uno::UNO_QUERY);
+                bool bActivationRecorded = false;
+
                 // Save the selected tree entries re-mark the objects in the view after navigation.
                 auto vSelectedEntryIds = mxTlbObjects->GetSelectedEntryIds();
 
@@ -368,6 +384,32 @@ IMPL_LINK_NOARG(SdNavigatorWin, ClickObjectHdl, weld::TreeView&, bool)
 
                 if (bIsCursorEntrySelected)
                 {
+                    // Phase 1b.1: for a page row, resolve the exact
+                    // retained snapshot page *before* the name-based
+                    // dispatch and validate live membership + name
+                    // consistency. Never dereference the snapshot
+                    // pointer without the membership check.
+                    rtl::Reference<SdrPage> xResolvedPage;
+                    bool bResolvedPageOk = false;
+                    if (nCursorEntryId == 1)
+                    {
+                        xResolvedPage = mxTlbObjects->GetCursorPageEntryPage();
+                        if (xResolvedPage)
+                        {
+                            SdDrawDocument* pLiveDoc = pDocShell->GetDoc();
+                            bool bMember = false;
+                            for (sal_uInt16 i = 0; pLiveDoc && i < pLiveDoc->GetPageCount(); ++i)
+                                bMember |= (static_cast<SdrPage*>(pLiveDoc->GetPage(i))
+                                            == xResolvedPage.get());
+                            for (sal_uInt16 i = 0; pLiveDoc && i < pLiveDoc->GetMasterPageCount(); ++i)
+                                bMember |= (static_cast<SdrPage*>(pLiveDoc->GetMasterPage(i))
+                                            == xResolvedPage.get());
+                            bResolvedPageOk =
+                                bMember
+                                && static_cast<SdPage*>(xResolvedPage.get())->GetName() == aStr;
+                        }
+                    }
+
                     // Set a temporary name, if need be, so the object can be navigated to.
                     bool bCursorEntryObjectHasEmptyName = false;
                     if (nCursorEntryId != 1 && pCursorEntryObject
@@ -384,6 +426,66 @@ IMPL_LINK_NOARG(SdNavigatorWin, ClickObjectHdl, weld::TreeView&, bool)
                     SfxStringItem aItem(SID_NAVIGATOR_OBJECT, aStr);
                     mpBindings->GetDispatcher()->ExecuteList(SID_NAVIGATOR_OBJECT,
                                             SfxCallMode::SLOT | SfxCallMode::RECORD, { &aItem });
+
+                    // Phase 1b.1: record the activation only when the
+                    // page the name-based dispatch landed on is exactly
+                    // the resolved snapshot page. Duplicate page names
+                    // land on the first match and are refused here.
+                    if (nCursorEntryId == 1 && bResolvedPageOk)
+                    {
+                        sd::DrawViewShell* pLandedShell =
+                            static_cast<sd::DrawViewShell*>(pViewShell);
+                        SdPage* pLandedPage =
+                            pLandedShell ? pLandedShell->GetActualPage() : nullptr;
+                        if (pLandedPage
+                            && static_cast<SdrPage*>(pLandedPage) == xResolvedPage.get())
+                        {
+                            auto xPinHolder =
+                                std::make_shared<rtl::Reference<SdrPage>>(xResolvedPage);
+                            cpo::uno::WeakReferenceHelper xWeakModel(xActivationModel);
+                            comphelper::ActivationEntry aEntry;
+                            aEntry.xModel = cpo::uno::WeakReferenceHelper(xActivationModel);
+                            aEntry.xController =
+                                cpo::uno::WeakReferenceHelper(xActivationController);
+                            aEntry.xPin = xPinHolder;
+                            aEntry.xWitness.set(cppu::getXWeak(xResolvedPage->getUnoPage().get()),
+                                                  css::uno::UNO_QUERY);
+                            aEntry.fIsAlive = [xPinHolder, xWeakModel]() {
+                                css::uno::Reference<css::uno::XInterface> const xModel =
+                                    xWeakModel.get();
+                                if (!xModel.is())
+                                    return false;
+                                auto* pModelImpl =
+                                    comphelper::getFromUnoTunnel<SdXImpressDocument>(xModel);
+                                SdDrawDocument* pDoc = pModelImpl ? pModelImpl->GetDoc() : nullptr;
+                                if (!pDoc)
+                                    return false;
+                                SdrPage* pPin = xPinHolder->get();
+                                for (sal_uInt16 i = 0; i < pDoc->GetPageCount(); ++i)
+                                {
+                                    if (static_cast<SdrPage*>(pDoc->GetPage(i)) == pPin)
+                                        return true;
+                                }
+                                for (sal_uInt16 i = 0; i < pDoc->GetMasterPageCount(); ++i)
+                                {
+                                    if (static_cast<SdrPage*>(pDoc->GetMasterPage(i)) == pPin)
+                                        return true;
+                                }
+                                return false;
+                            };
+                            aEntry.fIsSameObject =
+                                [xPinHolder](
+                                    css::uno::Reference<css::uno::XInterface> const& xCandidate) {
+                                    SdGenericDrawPage* pCandidatePage =
+                                        comphelper::getFromUnoTunnel<SdGenericDrawPage>(xCandidate);
+                                    return pCandidatePage
+                                           && pCandidatePage->GetPage() == xPinHolder->get();
+                                };
+                            bActivationRecorded =
+                                comphelper::ActivationRegistry::GetInstance().RecordActivation(
+                                    xActivationModel, xActivationController, std::move(aEntry));
+                        }
+                    }
 
                     if (bCursorEntryObjectHasEmptyName)
                     {
@@ -413,6 +515,13 @@ IMPL_LINK_NOARG(SdNavigatorWin, ClickObjectHdl, weld::TreeView&, bool)
                     // unmark
                     pDrawView->MarkObj(pCursorEntryObject, pDrawView->GetSdrPageView(), true);
                 }
+
+                // Phase 1b.1: every non-recorded outcome (shape row,
+                // unresolved/stale snapshot, duplicate-name landing on
+                // another page) supersedes any previous page activation.
+                if (!bActivationRecorded)
+                    comphelper::ActivationRegistry::GetInstance().ClearActivation(
+                        xActivationModel, xActivationController);
 
                 // SID_NAVIGATOR_STATE invalidate is done in DrawViewShell::ExecNavigatorWin
                 // and DrawDocShell::GotoBookmark. Update the bindings here to speed up Navigator

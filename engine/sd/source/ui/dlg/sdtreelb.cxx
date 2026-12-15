@@ -1235,6 +1235,12 @@ void SdPageObjsTLV::AddShapeList (
     OUString aUserData(u"1"_ustr);
     if (pShape != nullptr)
         aUserData = weld::toId(pShape);
+    else if (const SdPage* pEntryPage = dynamic_cast<const SdPage*>(&rList))
+        // Phase 1b.1 snapshot: retain the exact page object behind this
+        // top-level page/master entry, in Fill/tree order. The document
+        // owns the page mutably; AddShapeList receives it const.
+        maPageEntryPages.push_back(
+            static_cast<SdrPage*>(const_cast<SdPage*>(pEntryPage)));
 
     std::unique_ptr<weld::TreeIter> xEntry = m_xTreeView->make_iterator();
     InsertEntry(pParentEntry, aUserData, rsName, aIcon, xEntry.get());
@@ -1390,6 +1396,9 @@ void SdPageObjsTLV::Fill( const SdDrawDocument* pInDoc, SfxMedium* pInMedium,
     m_pMedium = pInMedium;
     m_aDocName = rDocName;
 
+    // Phase 1b.1: inactive-document tree carries no page snapshot.
+    maPageEntryPages.clear();
+
     OUString sId(OUString::number(1));
     // insert document name
     m_xTreeView->insert(nullptr, -1, &m_aDocName, &sId, nullptr, nullptr, true, m_xScratchIter.get());
@@ -1445,6 +1454,43 @@ void SdPageObjsTLV::SelectEntry(const SdrObject *pObj)
             return false;
         });
     }
+}
+
+void SdPageObjsTLV::clear()
+{
+    m_xTreeView->clear();
+    maPageEntryPages.clear();
+}
+
+rtl::Reference<SdrPage> SdPageObjsTLV::GetPageEntryPage(sal_uInt32 nIndex) const
+{
+    return nIndex < maPageEntryPages.size() ? maPageEntryPages[nIndex] : nullptr;
+}
+
+rtl::Reference<SdrPage> SdPageObjsTLV::GetCursorPageEntryPage() const
+{
+    std::unique_ptr<weld::TreeIter> xCursor(m_xTreeView->make_iterator());
+    if (!m_xTreeView->get_cursor(xCursor.get()))
+        return nullptr;
+    sal_uInt32 nOrdinal = 0;
+    std::unique_ptr<weld::TreeIter> xEntry(m_xTreeView->make_iterator());
+    if (!m_xTreeView->get_iter_first(*xEntry))
+        return nullptr;
+    do
+    {
+        // Page/master rows are the only top-level rows with id "1";
+        // shape rows are children and never consume a snapshot index.
+        if (m_xTreeView->get_id(*xEntry).toInt64() == 1)
+        {
+            ++nOrdinal;
+            if (xEntry->equal(*xCursor))
+                return GetPageEntryPage(nOrdinal - 1);
+        }
+        else if (xEntry->equal(*xCursor))
+            return nullptr; // cursor on a non-page top-level row
+    }
+    while (m_xTreeView->iter_next_sibling(*xEntry));
+    return nullptr;
 }
 
 SdPageObjsTLV::~SdPageObjsTLV()

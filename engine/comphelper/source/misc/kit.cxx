@@ -10,6 +10,7 @@
 #include <comphelper/kit.hxx>
 
 #include <atomic>
+#include <cstring>
 #include <map>
 #include <mutex>
 
@@ -303,6 +304,23 @@ const LanguageTag& getLocale()
 void setLanguageTag(const LanguageTag& rLanguageTag)
 {
     g_aLanguageAndLocale.setLanguage(rLanguageTag);
+}
+
+// The desktop apps resolve this through dlopen/dlsym rather than linking
+// libcomphelper directly (they load the engine payload dynamically, and a
+// link-time dependency on a placeholder-install-name dylib cannot be
+// recorded safely). A flat C symbol keeps that resolution one dlsym deep.
+extern "C" COMPHELPER_DLLPUBLIC void cok_set_ui_language(const char* pBcp47)
+{
+    if (!pBcp47 || !*pBcp47)
+    {
+        SAL_WARN("comphelper.kit", "cok_set_ui_language: empty language tag");
+        return;
+    }
+    const LanguageTag aTag(OUString(pBcp47, strlen(pBcp47), RTL_TEXTENCODING_UTF8),
+                           /*bCanonicalize*/ true);
+    g_aLanguageAndLocale.setLanguage(aTag);
+    SAL_INFO("comphelper.kit", "cok_set_ui_language: " << aTag.getBcp47());
 }
 
 const LanguageTag& getLanguageTag()

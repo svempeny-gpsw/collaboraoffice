@@ -103,6 +103,7 @@
 #include <comphelper/base64.hxx>
 #include <comphelper/dispatchcommand.hxx>
 #include <comphelper/embeddedobjectcontainer.hxx>
+#include <comphelper/activationregistry.hxx>
 #include <comphelper/kit.hxx>
 #include <comphelper/legacyunoapinotice.hxx>
 #include <comphelper/processfactory.hxx>
@@ -141,6 +142,26 @@
 #include <com/sun/star/style/TabStop.hpp>
 #include <com/sun/star/style/DropCapFormat.hpp>
 #include <com/sun/star/text/XTextViewCursor.hpp>
+#include <com/sun/star/text/XTextDocument.hpp>
+#include <com/sun/star/text/XTextContent.hpp>
+#include <com/sun/star/text/XTextRange.hpp>
+#include <com/sun/star/text/XTextRangeCompare.hpp>
+#include <com/sun/star/text/XBookmarksSupplier.hpp>
+#include <com/sun/star/rdf/XMetadatable.hpp>
+#include <com/sun/star/beans/StringPair.hpp>
+#include <com/sun/star/container/XNamed.hpp>
+#include <com/sun/star/container/XEnumeration.hpp>
+#include <com/sun/star/container/XEnumerationAccess.hpp>
+#include <com/sun/star/lang/XMultiComponentFactory.hpp>
+#include <com/sun/star/container/XIndexAccess.hpp>
+#include <com/sun/star/drawing/XDrawView.hpp>
+#include <com/sun/star/drawing/XDrawPagesSupplier.hpp>
+#include <com/sun/star/drawing/XShapes.hpp>
+#include <com/sun/star/drawing/XShape.hpp>
+#include <com/sun/star/drawing/FillStyle.hpp>
+#include <com/sun/star/drawing/LineStyle.hpp>
+#include <com/sun/star/awt/Point.hpp>
+#include <com/sun/star/awt/Size.hpp>
 #include <com/sun/star/frame/Desktop.hpp>
 #include <com/sun/star/frame/DispatchResultEvent.hpp>
 #include <com/sun/star/frame/DispatchResultState.hpp>
@@ -7401,6 +7422,1247 @@ static bool lcl_removeDocumentProperty(const char* pArguments, LibLODocument_Imp
 
 } // namespace (Inspire document properties)
 
+// Inspire Outline Notes anchors (Phase 1a prototype).
+//
+// The app owns outline-note identity (a GUID per target); the engine only
+// carries a discoverable anchor in the document so the association survives
+// save/reload and format conversion:
+//   Writer  - a bookmark named "INSP"+guid whose range starts at the first
+//             character of the heading paragraph (the only anchor shape
+//             verified to survive ODT<->DOCX round-trips; paragraph xml:id
+//             metadata is created as a secondary, ODF-only signal).
+//   Impress - a shape named "insp-"+guid on the slide (0.01mm, no fill, no
+//             line; verified to survive ODP<->PPTX round-trips). Slide names
+//             are NOT the anchor: PPTX export drops them and unnamed slides
+//             get position-synthesized names.
+// The read route reports raw anchor state (which headings/slides carry
+// which anchor names, plus anchors not attached to any target); validity
+// (valid / missing / duplicate) is classified by the app, which owns the
+// GUIDs. Writes are verified engine-side before success is reported: a
+// create only succeeds when the anchor is found afterwards, a remove only
+// when it is gone. Never a throw onto the kit thread.
+//
+// Wire contract:
+//   read   getCommandValues(".inspire:GetOutlineAnchors")
+//          Writer: {"kind":"writer","headings":[{"index","level","text",
+//                   "metadataStream","metadataId","fingerprint",
+//                   "anchorBookmarks":[...]}],
+//                   "unattachedAnchorBookmarks":[...]}
+//          Impress:{"kind":"presentation","slides":[{"index","apiName",
+//                   "shapeCount","fingerprint","anchorShapes":[...]}],
+//                   "duplicateAnchorGuids":[...]}
+//          other:  {"kind":"unsupported"}
+//   write  postUnoCommand(".inspire:SetOutlineAnchor",
+//                         {"target":"heading"|"slide","index":N (create),
+//                          "expectedFingerprint":"…" (create, required),
+//                          "guid":"…","action":"create"|"remove"})
+//          create addresses the target by enumeration index AND requires
+//          the caller to echo the fingerprint captured at enumeration; the
+//          engine re-enumerates fresh and refuses when the target at that
+//          index no longer matches (stale target: never guess). The
+//          fingerprint is a stale-operation guard only, never identity.
+//          remove addresses the guid alone, so an anchor can never be
+//          deleted off the wrong target; Writer removal is exact-name
+//          bookmark-object deletion, never the prefix-based slot.
+
+namespace
+{
+constexpr std::u16string_view lcl_outlineBookmarkPrefix = u"INSP";
+constexpr std::u16string_view lcl_outlineShapePrefix = u"insp-";
+
+/// A guid the anchor can carry: short, and only characters bookmark and
+/// shape names survive everywhere unescaped.
+static bool lcl_outlineGuidValid(const OUString& rGuid)
+{
+    if (rGuid.isEmpty() || rGuid.getLength() > 64)
+        return false;
+    for (sal_Int32 i = 0; i < rGuid.getLength(); ++i)
+    {
+        const sal_Unicode c = rGuid[i];
+        const bool bOk = (c >= u'0' && c <= u'9') || (c >= u'A' && c <= u'Z')
+                         || (c >= u'a' && c <= u'z') || c == u'-' || c == u'_';
+        if (!bOk)
+            return false;
+    }
+    return true;
+}
+
+/// Deterministic FNV-1a fingerprinter for stale-target guards.
+///
+/// Serialization (format v2, Phase 1a.3): every field is length-prefixed
+/// (field character count as 8-byte little-endian, then the UTF-16 code
+/// units, low byte first). v1 framed fields with a 0x1f terminator byte;
+/// that was ambiguous whenever document text itself contained U+001F (or
+/// U+1F1F, whose two bytes both look like terminators), letting different
+/// field splits hash identically in principle. Length prefixing makes the
+/// field boundaries unambiguous by construction for ANY field content,
+/// including embedded separators and NULs, with fixed field ordering at
+/// every call site. Integers go through feedField(OUString::number(...))
+/// - decimal text, culture-independent - so they inherit the same
+/// framing. The digest is a guard token the caller echoes back on
+/// create; it is never stored as identity anywhere, and format changes
+/// only affect comparisons within one engine build's session.
+struct lcl_OutlineFingerprinter
+{
+    sal_uInt64 nHash = 14695981039346656037ULL;
+
+    void feedByte(sal_uInt8 nByte)
+    {
+        nHash ^= nByte;
+        nHash *= 1099511628211ULL;
+    }
+    void feedU64(sal_uInt64 nValue)
+    {
+        for (int i = 0; i < 8; ++i)
+            feedByte(static_cast<sal_uInt8>(nValue >> (8 * i)));
+    }
+    void feedField(const OUString& rField)
+    {
+        feedU64(static_cast<sal_uInt64>(rField.getLength()));
+        for (sal_Int32 i = 0; i < rField.getLength(); ++i)
+        {
+            const sal_Unicode c = rField[i];
+            feedByte(static_cast<sal_uInt8>(c));
+            feedByte(static_cast<sal_uInt8>(c >> 8));
+        }
+    }
+    void feedInt(sal_Int64 nValue) { feedField(OUString::number(nValue)); }
+    OUString toHex() const
+    {
+        char aBuffer[17];
+        std::snprintf(aBuffer, sizeof(aBuffer), "%016llx",
+                      static_cast<unsigned long long>(nHash));
+        return OUString::createFromAscii(aBuffer);
+    }
+};
+
+static void lcl_outlineMarkModified(LibLODocument_Impl* pDocument)
+{
+    try
+    {
+        uno::Reference<css::util::XModifiable> xModified(pDocument->mxComponent, uno::UNO_QUERY);
+        if (xModified)
+            xModified->setModified(true);
+    }
+    catch (const uno::Exception&)
+    {
+        // The anchor write itself already landed in the model; a failed
+        // modified-flag update must not turn a verified write into a
+        // reported failure (the next ordinary edit re-dirties the model).
+    }
+}
+
+struct lcl_OutlineHeading
+{
+    sal_Int16 nLevel = 0;
+    OUString sText;
+    OUString sMetadataStream;
+    OUString sMetadataId;
+    uno::Reference<css::text::XTextContent> xContent;
+    uno::Reference<css::text::XTextRange> xRange;
+    std::vector<OUString> aAnchorBookmarks;
+};
+
+/// Every bookmark (name, range), once, for start-anchor matching.
+static std::vector<std::pair<OUString, uno::Reference<css::text::XTextRange>>>
+    lcl_outlineBookmarks(const uno::Reference<container::XNameAccess>& xBookmarks)
+{
+    std::vector<std::pair<OUString, uno::Reference<css::text::XTextRange>>> aResult;
+    if (!xBookmarks)
+        return aResult;
+    try
+    {
+        for (const OUString& rName : xBookmarks->getElementNames())
+        {
+            // SwXBookmark is an XTextContent, not an XTextRange: the
+            // bookmark's anchor range sits at its first character, which
+            // is exactly what start-anchor matching needs.
+            const uno::Reference<css::text::XTextContent> xContent(xBookmarks->getByName(rName),
+                                                                     uno::UNO_QUERY);
+            if (xContent)
+            {
+                uno::Reference<css::text::XTextRange> xAnchor = xContent->getAnchor();
+                if (xAnchor)
+                    aResult.emplace_back(rName, xAnchor);
+            }
+        }
+    }
+    catch (const uno::Exception&)
+    {
+        // Partial data is still data; callers classify what they see and a
+        // missed bookmark reads as a missing anchor (orphan), never a
+        // wrong attachment.
+    }
+    return aResult;
+}
+
+/// Headings in document order with start-anchored bookmark names. A
+/// bookmark anchors a heading when its range starts at the paragraph's
+/// first character (XTextRangeCompare); without a compare object the
+/// fallback is exact text equality, flagged to the caller.
+static std::vector<lcl_OutlineHeading> lcl_outlineHeadings(
+    const uno::Reference<css::text::XTextDocument>& xTextDoc,
+    const uno::Reference<container::XNameAccess>& xBookmarks,
+    bool& rUsedTextMatchFallback)
+{
+    std::vector<lcl_OutlineHeading> aHeadings;
+    rUsedTextMatchFallback = false;
+    uno::Reference<css::text::XText> xText = xTextDoc->getText();
+    if (!xText)
+        return aHeadings;
+    const uno::Reference<css::text::XTextRangeCompare> xCompare(xText, uno::UNO_QUERY);
+    if (!xCompare)
+        rUsedTextMatchFallback = true;
+    const auto aBookmarks = lcl_outlineBookmarks(xBookmarks);
+    try
+    {
+        uno::Reference<container::XEnumeration> xEnum;
+        const uno::Reference<container::XEnumerationAccess> xEnumAccess(xText, uno::UNO_QUERY);
+        if (xEnumAccess)
+            xEnum = xEnumAccess->createEnumeration();
+        while (xEnum.is() && xEnum->hasMoreElements())
+        {
+            const uno::Reference<css::text::XTextContent> xContent(
+                xEnum->nextElement(), uno::UNO_QUERY);
+            if (!xContent)
+                continue;
+            const uno::Reference<beans::XPropertySet> xProps(xContent, uno::UNO_QUERY);
+            sal_Int16 nLevel = 0;
+            if (xProps)
+            {
+                try
+                {
+                    xProps->getPropertyValue(u"OutlineLevel"_ustr) >>= nLevel;
+                }
+                catch (const uno::Exception&)
+                {
+                    continue;
+                }
+            }
+            if (nLevel < 1)
+                continue;
+            lcl_OutlineHeading aHeading;
+            aHeading.nLevel = nLevel;
+            aHeading.xContent = xContent;
+            aHeading.xRange.set(xContent, uno::UNO_QUERY);
+            if (aHeading.xRange)
+                aHeading.sText = aHeading.xRange->getString();
+            const uno::Reference<css::rdf::XMetadatable> xMeta(xContent, uno::UNO_QUERY);
+            if (xMeta)
+            {
+                const beans::StringPair aRef = xMeta->getMetadataReference();
+                aHeading.sMetadataStream = aRef.First;
+                aHeading.sMetadataId = aRef.Second;
+            }
+            if (aHeading.xRange)
+            {
+                for (const auto& rBookmark : aBookmarks)
+                {
+                    bool bAnchored = false;
+                    try
+                    {
+                        bAnchored = xCompare
+                                        ? (xCompare->compareRegionStarts(rBookmark.second,
+                                                                       aHeading.xRange)
+                                           == 0)
+                                        : (rBookmark.second->getString() == aHeading.sText);
+                    }
+                    catch (const uno::Exception&)
+                    {
+                        bAnchored = false;
+                    }
+                    if (bAnchored)
+                        aHeading.aAnchorBookmarks.push_back(rBookmark.first);
+                }
+            }
+            aHeadings.push_back(aHeading);
+        }
+    }
+    catch (const uno::Exception&)
+    {
+        // Headings collected so far are still reported.
+    }
+    return aHeadings;
+}
+
+/// Stale-target fingerprint for one heading: position, outline size,
+/// own level+exact text, and the previous/next heading's level+text.
+/// Two identical headings with different neighbours fingerprint
+/// differently; any insert/delete/rename/reorder touching the heading,
+/// its neighbours, or anything above it changes the digest and the
+/// create is refused (the caller re-reads enumeration and retries).
+/// Anchors and metadata are deliberately excluded so a fingerprint
+/// stays valid across the anchor write itself (idempotent re-create).
+static OUString lcl_outlineHeadingFingerprint(
+    const std::vector<lcl_OutlineHeading>& rHeadings, sal_Int32 nIndex)
+{
+    if (nIndex < 0 || nIndex >= static_cast<sal_Int32>(rHeadings.size()))
+        return OUString();
+    lcl_OutlineFingerprinter aFingerprinter;
+    aFingerprinter.feedField(u"outline-heading-v2"_ustr);
+    aFingerprinter.feedInt(nIndex);
+    aFingerprinter.feedInt(static_cast<sal_Int64>(rHeadings.size()));
+    const lcl_OutlineHeading& rHeading = rHeadings[nIndex];
+    aFingerprinter.feedInt(rHeading.nLevel);
+    aFingerprinter.feedField(rHeading.sText);
+    aFingerprinter.feedInt(nIndex > 0 ? 1 : 0);
+    if (nIndex > 0)
+    {
+        aFingerprinter.feedInt(rHeadings[nIndex - 1].nLevel);
+        aFingerprinter.feedField(rHeadings[nIndex - 1].sText);
+    }
+    aFingerprinter.feedInt(nIndex + 1 < static_cast<sal_Int32>(rHeadings.size()) ? 1 : 0);
+    if (nIndex + 1 < static_cast<sal_Int32>(rHeadings.size()))
+    {
+        aFingerprinter.feedInt(rHeadings[nIndex + 1].nLevel);
+        aFingerprinter.feedField(rHeadings[nIndex + 1].sText);
+    }
+    return aFingerprinter.toHex();
+}
+
+static uno::Reference<container::XNameAccess>
+    lcl_outlineBookmarkAccess(const uno::Reference<uno::XInterface>& xModel)
+{
+    const uno::Reference<css::text::XBookmarksSupplier> xSupplier(xModel, uno::UNO_QUERY);
+    return xSupplier ? xSupplier->getBookmarks() : uno::Reference<container::XNameAccess>();
+}
+
+static bool lcl_outlineRemoveHeadingAnchor(LibLODocument_Impl* pDocument,
+                                           const OUString& rGuid);
+
+/// Create the heading anchor: select the heading paragraph with the view
+/// cursor, dispatch InsertBookmark, restore the user's cursor, then verify
+/// by re-reading the bookmark table. Refuses when the same anchor name
+/// already exists anywhere (the app must surface that as a duplicate, not
+/// silently share identity).
+static bool lcl_outlineCreateHeadingAnchor(LibLODocument_Impl* pDocument, SfxViewShell* pViewShell,
+                                    sal_Int32 nIndex, const OUString& rGuid,
+                                    const OUString& rExpectedFingerprint)
+{
+    const uno::Reference<css::text::XTextDocument> xTextDoc(pDocument->mxComponent,
+                                                            uno::UNO_QUERY);
+    if (!xTextDoc || !pViewShell)
+    {
+        return false;
+    }
+    const OUString sName = OUString::Concat(lcl_outlineBookmarkPrefix) + rGuid;
+    const uno::Reference<container::XNameAccess> xBookmarks = lcl_outlineBookmarkAccess(xTextDoc);
+    if (!xBookmarks)
+        return false;
+    bool bFallback = false;
+    const auto aHeadings = lcl_outlineHeadings(xTextDoc, xBookmarks, bFallback);
+    if (nIndex < 0 || nIndex >= static_cast<sal_Int32>(aHeadings.size()))
+        return false;
+    // Stale-target guard: the heading now at this index must be the very
+    // target the caller enumerated. A changed neighbourhood (insert,
+    // delete, rename, reorder above or beside it, identical-text twins)
+    // refuses the write rather than anchoring the wrong heading; the
+    // caller re-reads enumeration and retries with a fresh fingerprint.
+    if (rExpectedFingerprint.isEmpty()
+        || lcl_outlineHeadingFingerprint(aHeadings, nIndex) != rExpectedFingerprint)
+        return false;
+    try
+    {
+        if (xBookmarks->hasByName(sName))
+        {
+            // Idempotent only when it already anchors exactly this heading.
+            const auto& rAnchors = aHeadings[nIndex].aAnchorBookmarks;
+            return std::find(rAnchors.begin(), rAnchors.end(), sName) != rAnchors.end();
+        }
+    }
+    catch (const uno::Exception&)
+    {
+        return false;
+    }
+    const lcl_OutlineHeading& rHeading = aHeadings[nIndex];
+    if (!rHeading.xRange)
+        return false;
+    // Select the heading with the view cursor (InsertBookmark acts on the
+    // selection), dispatch, then put the user's cursor back where it was.
+    const uno::Reference<css::frame::XController> xController = pViewShell->GetController();
+    const uno::Reference<css::text::XTextViewCursorSupplier> xSupplier(xController, uno::UNO_QUERY);
+    if (!xSupplier)
+        return false;
+    const uno::Reference<css::text::XTextCursor> xViewCursor = xSupplier->getViewCursor();
+    if (!xViewCursor)
+    {
+        return false;
+    }
+    // Snapshot the user's cursor range on an independent cursor (the view
+    // cursor object itself mutates when moved). Restored only after the
+    // queued InsertBookmark dispatch has actually run - restoring first
+    // would bookmark the restored position instead of the heading.
+    uno::Reference<css::text::XTextRange> xSaved;
+    if (const uno::Reference<css::text::XText> xText = xTextDoc->getText())
+    {
+        const uno::Reference<css::text::XTextCursor> xCopy = xText->createTextCursor();
+        if (xCopy)
+        {
+            xCopy->gotoRange(xViewCursor, false);
+            xSaved.set(xCopy);
+        }
+    }
+    bool bDispatched = false;
+    try
+    {
+        xViewCursor->gotoRange(rHeading.xRange->getStart(), false);
+        xViewCursor->gotoRange(rHeading.xRange->getEnd(), true);
+        bDispatched = comphelper::dispatchCommand(
+            u".uno:InsertBookmark"_ustr, xController,
+            comphelper::InitPropertySequence({ { u"Bookmark"_ustr, cpo::uno::Any(sName) } }));
+    }
+    catch (const uno::Exception&)
+    {
+        bDispatched = false;
+    }
+    if (!bDispatched)
+    {
+        return false;
+    }
+    // The slot dispatch is posted to the view's event queue (kit/unipoll
+    // pumps it on later API calls); flush pending events so the verify
+    // below reads the table the dispatch actually produced.
+    for (int i = 0; i < 100; ++i)
+    {
+        bool bPresent = false;
+        try { bPresent = xBookmarks->hasByName(sName); } catch (const uno::Exception&) {}
+        if (bPresent)
+            break;
+        Application::Reschedule(true);
+    }
+    try
+    {
+        if (xSaved)
+            xViewCursor->gotoRange(xSaved, true);
+    }
+    catch (const uno::Exception&)
+    {
+    }
+    // No secondary metadata: the bookmark is the sole authoritative Writer
+    // identity. materializing an xml:id registration (the former
+    // ensureMetadataReference call) added model side effects on documents
+    // that had none (RDF registration written on next ODF save, not
+    // undoable) for no identity benefit, so 1a.2 removed it. metadataId in
+    // read-back stays diagnostic-only and never gates attachment.
+    bool bVerified = false;
+    try
+    {
+        bVerified = xBookmarks->hasByName(sName);
+    }
+    catch (const uno::Exception&)
+    {
+        bVerified = false;
+    }
+    if (bVerified)
+    {
+        // Post-create verification (Phase 1a.3 race hardening): the Insert-
+        // Bookmark dispatch executes during the Reschedule flush above,
+        // the one window in this write where queued events can run.
+        // Confirm the bookmark actually anchored the fingerprinted target
+        // heading - not merely that some bookmark with this name exists.
+        // On mismatch, remove the just-created bookmark exactly and
+        // refuse, rather than report success for a wrong attachment.
+        bool bFallbackAfter = false;
+        const auto aHeadingsAfter = lcl_outlineHeadings(xTextDoc, xBookmarks, bFallbackAfter);
+        bool bOnTarget = false;
+        for (sal_Int32 j = 0; j < static_cast<sal_Int32>(aHeadingsAfter.size()) && !bOnTarget; ++j)
+        {
+            const auto& rAnchors = aHeadingsAfter[j].aAnchorBookmarks;
+            if (std::find(rAnchors.begin(), rAnchors.end(), sName) != rAnchors.end())
+            {
+                bOnTarget = lcl_outlineHeadingFingerprint(aHeadingsAfter, j)
+                            == rExpectedFingerprint;
+            }
+        }
+        if (!bOnTarget)
+        {
+            lcl_outlineRemoveHeadingAnchor(pDocument, rGuid);
+            return false;
+        }
+    }
+    if (bVerified)
+        lcl_outlineMarkModified(pDocument);
+    return bVerified;
+}
+
+/// Remove the heading anchor for one guid (addressed by guid alone, never
+/// by index, so it cannot delete another heading's anchor). Deletion is
+/// by bookmark OBJECT: getByName -> XTextContent -> XComponent::dispose()
+/// deletes exactly that bookmark (SwXBookmark::dispose calls
+/// IDocumentMarkAccess::deleteMark on itself).
+///
+/// The .uno:DeleteBookmarks slot must NOT be used here, not even as a
+/// fallback: it deletes by name PREFIX (BookmarkNamePrefix), so removing
+/// INSPaaa111 also removed INSPaaa111bbb222 (live-confirmed 1a.1). Exact
+/// object deletion makes removing one anchor incapable of touching any
+/// other, whatever the guids look like.
+static bool lcl_outlineRemoveHeadingAnchor(LibLODocument_Impl* pDocument,
+                                           const OUString& rGuid)
+{
+    const uno::Reference<css::text::XTextDocument> xTextDoc(pDocument->mxComponent,
+                                                            uno::UNO_QUERY);
+    if (!xTextDoc)
+        return false;
+    const OUString sName = OUString::Concat(lcl_outlineBookmarkPrefix) + rGuid;
+    const uno::Reference<container::XNameAccess> xBookmarks = lcl_outlineBookmarkAccess(xTextDoc);
+    if (!xBookmarks)
+        return false;
+    uno::Reference<css::text::XTextContent> xContent;
+    try
+    {
+        if (!xBookmarks->hasByName(sName))
+            return false;
+        xContent = uno::Reference<css::text::XTextContent>(xBookmarks->getByName(sName),
+                                                           uno::UNO_QUERY);
+    }
+    catch (const uno::Exception&)
+    {
+        return false;
+    }
+    const uno::Reference<css::lang::XComponent> xComponent(xContent, uno::UNO_QUERY);
+    if (!xComponent)
+        return false;
+    try
+    {
+        xComponent->dispose();
+    }
+    catch (const uno::Exception&)
+    {
+        return false;
+    }
+    bool bGone = false;
+    try
+    {
+        bGone = !xBookmarks->hasByName(sName);
+    }
+    catch (const uno::Exception&)
+    {
+        bGone = false;
+    }
+    if (bGone)
+        lcl_outlineMarkModified(pDocument);
+    return bGone;
+}
+
+/// The slide (0-based draw-page index) carrying shape `rShapeName`, or -1.
+/// When `pShapes` is given it receives that slide's XShapes collection.
+static sal_Int32 lcl_outlineFindAnchorSlide(const uno::Reference<drawing::XDrawPagesSupplier>& xPages,
+                                     const OUString& rShapeName,
+                                     uno::Reference<drawing::XShapes>* pShapes)
+{
+    try
+    {
+        const uno::Reference<container::XIndexAccess> xDrawPages = xPages->getDrawPages();
+        const sal_Int32 nCount = xDrawPages->getCount();
+        for (sal_Int32 i = 0; i < nCount; ++i)
+        {
+            const uno::Reference<drawing::XShapes> xShapes(xDrawPages->getByIndex(i),
+                                                           uno::UNO_QUERY);
+            if (!xShapes)
+                continue;
+            const sal_Int32 nShapes = xShapes->getCount();
+            for (sal_Int32 j = 0; j < nShapes; ++j)
+            {
+                const uno::Reference<container::XNamed> xNamed(xShapes->getByIndex(j),
+                                                               uno::UNO_QUERY);
+                if (xNamed && xNamed->getName() == rShapeName)
+                {
+                    if (pShapes)
+                        *pShapes = xShapes;
+                    return i;
+                }
+            }
+        }
+    }
+    catch (const uno::Exception&)
+    {
+    }
+    return -1;
+}
+
+/// Stale-target fingerprint for one slide: position, deck size, API
+/// name, non-anchor shape count, and the ordered NON-ANCHOR shapes'
+/// types, names, geometry (1/100mm) and text (first 8192 chars per
+/// shape). Two slides sharing a name and a shape count still fingerprint
+/// differently when any shape's type, name, place, size or text differs;
+/// any edit to the slide changes the digest and the create is refused
+/// (caller re-reads and retries).
+///
+/// Anchor shapes (insp- prefixed) are EXCLUDED (Phase 1a.3): including
+/// them made anchor creation invalidate the slide's own fingerprint
+/// (the new shape changed count/type/name), breaking idempotent
+/// re-create with the enumerated token and forcing a re-read after
+/// every anchor write. Excluding them keeps the fingerprint stable
+/// across anchor create/remove - exactly like Writer, whose bookmarks
+/// are excluded - while duplicate-GUID refusal stays a separate check.
+/// Never identity: the fingerprint only proves the slide enumerated is
+/// the slide being written. Empty return = no such slide / unreadable.
+static OUString lcl_outlineSlideFingerprint(
+    const uno::Reference<drawing::XDrawPagesSupplier>& xPages, sal_Int32 nIndex)
+{
+    try
+    {
+        const uno::Reference<container::XIndexAccess> xDrawPages = xPages->getDrawPages();
+        const sal_Int32 nCount = xDrawPages->getCount();
+        if (nIndex < 0 || nIndex >= nCount)
+            return OUString();
+        const uno::Reference<uno::XInterface> xPageObj(xDrawPages->getByIndex(nIndex),
+                                                       uno::UNO_QUERY);
+        lcl_OutlineFingerprinter aFingerprinter;
+        aFingerprinter.feedField(u"outline-slide-v2"_ustr);
+        aFingerprinter.feedInt(nIndex);
+        aFingerprinter.feedInt(nCount);
+        const uno::Reference<container::XNamed> xPageNamed(xPageObj, uno::UNO_QUERY);
+        aFingerprinter.feedField(xPageNamed ? xPageNamed->getName() : OUString());
+        const uno::Reference<drawing::XShapes> xShapes(xPageObj, uno::UNO_QUERY);
+        if (xShapes)
+        {
+            const sal_Int32 nShapes = xShapes->getCount();
+            // Count of non-anchor shapes first (anchor shapes excluded
+            // from the fingerprint entirely - see doc comment above).
+            sal_Int32 nContentShapes = 0;
+            for (sal_Int32 j = 0; j < nShapes; ++j)
+            {
+                const uno::Reference<container::XNamed> xCountNamed(xShapes->getByIndex(j),
+                                                                    uno::UNO_QUERY);
+                if (!xCountNamed || !xCountNamed->getName().startsWith(lcl_outlineShapePrefix))
+                    ++nContentShapes;
+            }
+            aFingerprinter.feedInt(nContentShapes);
+            for (sal_Int32 j = 0; j < nShapes; ++j)
+            {
+                const uno::Reference<uno::XInterface> xShapeObj(xShapes->getByIndex(j),
+                                                                uno::UNO_QUERY);
+                const uno::Reference<container::XNamed> xShapeNamed(xShapeObj, uno::UNO_QUERY);
+                if (xShapeNamed && xShapeNamed->getName().startsWith(lcl_outlineShapePrefix))
+                    continue; // anchor shape: excluded (see doc comment)
+                const uno::Reference<drawing::XShape> xShape(xShapeObj, uno::UNO_QUERY);
+                aFingerprinter.feedField(xShape ? xShape->getShapeType() : OUString());
+                aFingerprinter.feedField(xShapeNamed ? xShapeNamed->getName() : OUString());
+                if (xShape)
+                {
+                    const awt::Point aPos = xShape->getPosition();
+                    const awt::Size aSize = xShape->getSize();
+                    aFingerprinter.feedInt(aPos.X);
+                    aFingerprinter.feedInt(aPos.Y);
+                    aFingerprinter.feedInt(aSize.Width);
+                    aFingerprinter.feedInt(aSize.Height);
+                }
+                const uno::Reference<css::text::XText> xShapeText(xShapeObj, uno::UNO_QUERY);
+                OUString sText;
+                if (xShapeText)
+                {
+                    const uno::Reference<css::text::XTextRange> xTextRange(xShapeText->getText(),
+                                                                            uno::UNO_QUERY);
+                    if (xTextRange)
+                    {
+                        const OUString sFull = xTextRange->getString();
+                        sText = sFull.copy(0, std::min<sal_Int32>(8192, sFull.getLength()));
+                    }
+                }
+                aFingerprinter.feedField(sText);
+            }
+        }
+        return aFingerprinter.toHex();
+    }
+    catch (const uno::Exception&)
+    {
+        return OUString();
+    }
+}
+
+/// Create the slide anchor shape: 1x1 (0.01mm), at the origin, no fill and
+/// no line, empty text - present in the page's object list, absent from
+/// the rendered page. Refuses when the same anchor name exists on any
+/// slide (duplicate identity is the app's orphan signal, not a state to
+/// silently extend).
+static bool lcl_outlineCreateSlideAnchor(LibLODocument_Impl* pDocument,
+                                  const uno::Reference<drawing::XDrawPagesSupplier>& xPages,
+                                  sal_Int32 nIndex, const OUString& rGuid,
+                                  const OUString& rExpectedFingerprint)
+{
+    // Stale-target guard: the slide now at this index must fingerprint
+    // exactly as the caller enumerated it. A missing fingerprint fails
+    // closed - create is never attempted unguarded.
+    const OUString sFingerprint = lcl_outlineSlideFingerprint(xPages, nIndex);
+    if (sFingerprint.isEmpty() || sFingerprint != rExpectedFingerprint)
+        return false;
+    const OUString sName = OUString::Concat(lcl_outlineShapePrefix) + rGuid;
+    uno::Reference<drawing::XShapes> xFoundShapes;
+    const sal_Int32 nFound = lcl_outlineFindAnchorSlide(xPages, sName, &xFoundShapes);
+    if (nFound >= 0)
+        return nFound == nIndex; // idempotent only on the same slide
+    uno::Reference<drawing::XShapes> xShapes;
+    try
+    {
+        const uno::Reference<container::XIndexAccess> xDrawPages = xPages->getDrawPages();
+        if (nIndex < 0 || nIndex >= xDrawPages->getCount())
+            return false;
+        xShapes = uno::Reference<drawing::XShapes>(xDrawPages->getByIndex(nIndex),
+                                                   uno::UNO_QUERY);
+    }
+    catch (const uno::Exception&)
+    {
+        return false;
+    }
+    if (!xShapes)
+    {
+        return false;
+    }
+    uno::Reference<uno::XInterface> xShapeObj;
+    try
+    {
+        // Shape services are instantiated by the document model itself
+        // (SdXDrawDocument is an XMultiServiceFactory for drawing shapes);
+        // the process service manager does not provide them in kit.
+        const uno::Reference<lang::XMultiServiceFactory> xFactory(pDocument->mxComponent,
+                                                                  uno::UNO_QUERY);
+        if (xFactory)
+            xShapeObj = xFactory->createInstance(u"com.sun.star.drawing.RectangleShape"_ustr);
+    }
+    catch (const uno::Exception&)
+    {
+        return false;
+    }
+    const uno::Reference<drawing::XShape> xShape(xShapeObj, uno::UNO_QUERY);
+    if (!xShape)
+        return false;
+    try
+    {
+        xShape->setPosition(awt::Point(0, 0));
+        xShape->setSize(awt::Size(1, 1));
+        const uno::Reference<container::XNamed> xNamed(xShapeObj, uno::UNO_QUERY);
+        if (xNamed)
+            xNamed->setName(sName);
+        const uno::Reference<beans::XPropertySet> xProps(xShapeObj, uno::UNO_QUERY);
+        if (xProps)
+        {
+            try
+            {
+                xProps->setPropertyValue(u"FillStyle"_ustr,
+                                         cpo::uno::Any(drawing::FillStyle_NONE));
+            }
+            catch (const uno::Exception&)
+            {
+            }
+            try
+            {
+                xProps->setPropertyValue(u"LineStyle"_ustr,
+                                         cpo::uno::Any(drawing::LineStyle_NONE));
+            }
+            catch (const uno::Exception&)
+            {
+            }
+        }
+        const uno::Reference<css::text::XText> xShapeText(xShapeObj, uno::UNO_QUERY);
+        if (xShapeText)
+            xShapeText->setString(u""_ustr);
+        xShapes->add(xShape);
+    }
+    catch (const uno::Exception&)
+    {
+        return false;
+    }
+    const bool bVerified = lcl_outlineFindAnchorSlide(xPages, sName, nullptr) == nIndex;
+    if (bVerified)
+        lcl_outlineMarkModified(pDocument);
+    return bVerified;
+}
+
+/// Remove the slide anchor shape for one guid, wherever it is.
+static bool lcl_outlineRemoveSlideAnchor(LibLODocument_Impl* pDocument,
+                                  const uno::Reference<drawing::XDrawPagesSupplier>& xPages,
+                                  const OUString& rGuid)
+{
+    const OUString sName = OUString::Concat(lcl_outlineShapePrefix) + rGuid;
+    uno::Reference<drawing::XShapes> xShapes;
+    if (lcl_outlineFindAnchorSlide(xPages, sName, &xShapes) < 0 || !xShapes)
+        return false;
+    try
+    {
+        const sal_Int32 nShapes = xShapes->getCount();
+        for (sal_Int32 j = 0; j < nShapes; ++j)
+        {
+            const uno::Reference<drawing::XShape> xShape(xShapes->getByIndex(j), uno::UNO_QUERY);
+            const uno::Reference<container::XNamed> xNamed(xShape, uno::UNO_QUERY);
+            if (xNamed && xNamed->getName() == sName)
+            {
+                xShapes->remove(xShape);
+                break;
+            }
+        }
+    }
+    catch (const uno::Exception&)
+    {
+        return false;
+    }
+    const bool bGone = lcl_outlineFindAnchorSlide(xPages, sName, nullptr) < 0;
+    if (bGone)
+        lcl_outlineMarkModified(pDocument);
+    return bGone;
+}
+
+/// Presentation-kind gate: Calc sheets are also XDrawPagesSupplier pages,
+/// so the draw-pages interface alone would misclassify spreadsheets as
+/// presentations. Only genuine presentation/drawing documents qualify.
+static bool lcl_outlineIsPresentationDocument(const uno::Reference<uno::XInterface>& xModel)
+{
+    const uno::Reference<lang::XServiceInfo> xServices(xModel, uno::UNO_QUERY);
+    return xServices
+           && (xServices->supportsService(u"com.sun.star.presentation.PresentationDocument"_ustr)
+               || xServices->supportsService(u"com.sun.star.drawing.DrawingDocument"_ustr));
+}
+
+/// `.inspire:GetOutlineAnchors` read: raw anchor state for Writer headings
+/// or Impress slides, `unsupported` for every other document kind (Calc
+/// included - outline notes are out of scope there).
+static char* lcl_getOutlineAnchors(COKitDocument* pThis)
+{
+    tools::JsonWriter aJson;
+    aJson.put("commandName", ".inspire:GetOutlineAnchors");
+    LibLODocument_Impl* pDocument = static_cast<LibLODocument_Impl*>(pThis);
+    if (!pDocument || !pDocument->mxComponent)
+    {
+        aJson.put("kind", "unsupported");
+        aJson.put("error", "no document");
+        return convertOString(aJson.finishAndGetAsOString());
+    }
+    const uno::Reference<uno::XInterface> xModel(pDocument->mxComponent);
+    const uno::Reference<css::text::XTextDocument> xTextDoc(xModel, uno::UNO_QUERY);
+    if (xTextDoc)
+    {
+        const uno::Reference<container::XNameAccess> xBookmarks = lcl_outlineBookmarkAccess(xModel);
+        bool bFallback = false;
+        const auto aHeadings = lcl_outlineHeadings(xTextDoc, xBookmarks, bFallback);
+        aJson.put("kind", "writer");
+        aJson.put("textMatchFallback", bFallback);
+        std::vector<OUString> aMatched;
+        {
+            auto aArray = aJson.startArray("headings");
+            sal_Int32 nIndex = 0;
+            for (const auto& rHeading : aHeadings)
+            {
+                auto aItem = aJson.startStruct();
+                aJson.put("index", nIndex);
+                aJson.put("level", static_cast<sal_Int32>(rHeading.nLevel));
+                aJson.put("text", rHeading.sText);
+                aJson.put("metadataStream", rHeading.sMetadataStream);
+                aJson.put("metadataId", rHeading.sMetadataId);
+                aJson.put("fingerprint",
+                          lcl_outlineHeadingFingerprint(aHeadings, nIndex));
+                ++nIndex;
+                {
+                    auto aBookmarks = aJson.startArray("anchorBookmarks");
+                    for (const OUString& rName : rHeading.aAnchorBookmarks)
+                    {
+                        aJson.putSimpleValue(rName);
+                        aMatched.push_back(rName);
+                    }
+                }
+            }
+        }
+        {
+            auto aArray = aJson.startArray("unattachedAnchorBookmarks");
+            for (const auto& rBookmark : lcl_outlineBookmarks(xBookmarks))
+            {
+                if (!rBookmark.first.startsWith(lcl_outlineBookmarkPrefix))
+                    continue;
+                if (std::find(aMatched.begin(), aMatched.end(), rBookmark.first) == aMatched.end())
+                    aJson.putSimpleValue(rBookmark.first);
+            }
+        }
+        return convertOString(aJson.finishAndGetAsOString());
+    }
+    const uno::Reference<drawing::XDrawPagesSupplier> xPages(xModel, uno::UNO_QUERY);
+    if (xPages && lcl_outlineIsPresentationDocument(xModel))
+    {
+        aJson.put("kind", "presentation");
+        // Anchor-shape occurrences across the whole deck (a shape name
+        // cloned by DuplicatePage/paste lands on two slides): guid with
+        // count > 1 is duplicate/ambiguous. The engine only reports the
+        // fact; the app owns the orphan policy (never first-match).
+        std::map<OUString, sal_Int32> aAnchorOccurrences;
+        {
+            auto aArray = aJson.startArray("slides");
+            try
+            {
+                const uno::Reference<container::XIndexAccess> xDrawPages = xPages->getDrawPages();
+                const sal_Int32 nCount = xDrawPages->getCount();
+                for (sal_Int32 i = 0; i < nCount; ++i)
+                {
+                    const uno::Reference<uno::XInterface> xPageObj(xDrawPages->getByIndex(i),
+                                                                   uno::UNO_QUERY);
+                    auto aItem = aJson.startStruct();
+                    aJson.put("index", i);
+                    OUString sApiName;
+                    const uno::Reference<container::XNamed> xNamed(xPageObj, uno::UNO_QUERY);
+                    if (xNamed)
+                        sApiName = xNamed->getName();
+                    aJson.put("apiName", sApiName);
+                    sal_Int32 nShapeCount = 0;
+                    std::vector<OUString> aAnchors;
+                    const uno::Reference<drawing::XShapes> xShapes(xPageObj, uno::UNO_QUERY);
+                    if (xShapes)
+                    {
+                        nShapeCount = xShapes->getCount();
+                        for (sal_Int32 j = 0; j < nShapeCount; ++j)
+                        {
+                            const uno::Reference<container::XNamed> xShapeNamed(
+                                xShapes->getByIndex(j), uno::UNO_QUERY);
+                            if (xShapeNamed && xShapeNamed->getName().startsWith(lcl_outlineShapePrefix))
+                                aAnchors.push_back(xShapeNamed->getName());
+                        }
+                    }
+                    aJson.put("shapeCount", nShapeCount);
+                    aJson.put("fingerprint", lcl_outlineSlideFingerprint(xPages, i));
+                    for (const OUString& rName : aAnchors)
+                        aAnchorOccurrences[rName]++;
+                    auto aAnchorsArray = aJson.startArray("anchorShapes");
+                    for (const OUString& rName : aAnchors)
+                        aJson.putSimpleValue(rName);
+                }
+            }
+            catch (const uno::Exception&)
+            {
+                // Slides emitted so far are still reported.
+            }
+        }
+        {
+            auto aArray = aJson.startArray("duplicateAnchorGuids");
+            for (const auto& rOccurrence : aAnchorOccurrences)
+            {
+                if (rOccurrence.second > 1)
+                {
+                    aJson.putSimpleValue(rOccurrence.first.copy(
+                        lcl_outlineShapePrefix.size()));
+                }
+            }
+        }
+        return convertOString(aJson.finishAndGetAsOString());
+    }
+    aJson.put("kind", "unsupported");
+    return convertOString(aJson.finishAndGetAsOString());
+}
+
+/// `.inspire:SetOutlineAnchor` arguments: target/action/guid strings,
+/// the create-time target index, and the expected stale-target
+/// fingerprint (create only; absent on remove, which is guid-addressed).
+/// Anything malformed is a refused write.
+static bool lcl_outlineAnchorArguments(const char* pArguments, OUString& rTarget, sal_Int32& rIndex,
+                                OUString& rGuid, OUString& rAction,
+                                OUString& rExpectedFingerprint, OUString& rTokenId)
+{
+    rIndex = -1;
+    rExpectedFingerprint = OUString();
+    rTokenId = OUString();
+    if (!pArguments)
+        return false;
+    boost::property_tree::ptree aTree;
+    try
+    {
+        std::stringstream aStream(pArguments);
+        boost::property_tree::read_json(aStream, aTree);
+    }
+    catch (const std::exception&)
+    {
+        SAL_WARN("kit", "Inspire outline anchor: unparseable argument JSON");
+        return false;
+    }
+    const auto aTarget = aTree.get_optional<std::string>("target");
+    const auto aGuid = aTree.get_optional<std::string>("guid");
+    const auto aAction = aTree.get_optional<std::string>("action");
+    if (!aTarget || !aGuid || !aAction)
+        return false;
+    rTarget = OStringToOUString(OString(*aTarget), RTL_TEXTENCODING_UTF8);
+    rGuid = OStringToOUString(OString(*aGuid), RTL_TEXTENCODING_UTF8);
+    rAction = OStringToOUString(OString(*aAction), RTL_TEXTENCODING_UTF8);
+    rIndex = aTree.get("index", -1);
+    const auto aFingerprint = aTree.get_optional<std::string>("expectedFingerprint");
+    if (aFingerprint)
+        rExpectedFingerprint = OStringToOUString(OString(*aFingerprint), RTL_TEXTENCODING_UTF8);
+    const auto aToken = aTree.get_optional<std::string>("tokenId");
+    if (aToken)
+        rTokenId = OStringToOUString(OString(*aToken), RTL_TEXTENCODING_UTF8);
+    return lcl_outlineGuidValid(rGuid);
+}
+
+/// Phase 1b.1 identity candidates: the freshly enumerated UNO object
+/// for the current target of this view - the caret heading's wrapper
+/// (Writer) or the current page (Impress). Returns empty when the
+/// caret/current page is not a valid target of either kind.
+static uno::Reference<uno::XInterface>
+    lcl_outlineCurrentTargetCandidate(LibLODocument_Impl* pDocument, SfxViewShell* pViewShell,
+                                      OUString& rKind)
+{
+    rKind = OUString();
+    if (!pDocument || !pViewShell)
+        return uno::Reference<uno::XInterface>();
+    uno::Reference<frame::XController> xController = pViewShell->GetController();
+    if (!xController)
+        return uno::Reference<uno::XInterface>();
+
+    // Writer: caret paragraph, matched to its heading enumeration
+    // wrapper by paragraph-start position (never by text or index).
+    const uno::Reference<css::text::XTextDocument> xTextDoc(pDocument->mxComponent, uno::UNO_QUERY);
+    if (xTextDoc)
+    {
+        const uno::Reference<css::text::XTextViewCursorSupplier> xSupplier(xController,
+                                                                      uno::UNO_QUERY);
+        const uno::Reference<css::text::XTextCursor> xCursor(xSupplier ? xSupplier->getViewCursor()
+                                                                  : nullptr,
+                                                        uno::UNO_QUERY);
+        uno::Reference<css::text::XText> xText = xCursor ? xCursor->getText() : nullptr;
+        if (xCursor && xText)
+        {
+            uno::Reference<css::text::XTextCursor> xPara = xText->createTextCursorByRange(xCursor->getStart());
+            const uno::Reference<css::text::XParagraphCursor> xParaCursor(xPara, uno::UNO_QUERY);
+            const uno::Reference<css::text::XTextRangeCompare> xCompare(xText, uno::UNO_QUERY);
+            if (xPara && xParaCursor && xCompare && xParaCursor->gotoStartOfParagraph(false))
+            {
+                bool bFallback = false;
+                const auto aHeadings = lcl_outlineHeadings(
+                    xTextDoc, lcl_outlineBookmarkAccess(pDocument->mxComponent), bFallback);
+                for (const auto& rHeading : aHeadings)
+                {
+                    bool bSameStart = false;
+                    try
+                    {
+                        bSameStart = xCompare->compareRegionStarts(xPara, rHeading.xRange) == 0;
+                    }
+                    catch (const uno::Exception&)
+                    {
+                        bSameStart = false;
+                    }
+                    if (bSameStart)
+                    {
+                        rKind = u"heading"_ustr;
+                        // Canonical XInterface via query: the witness
+                        // recorded at activation time is query-canonical,
+                        // and a statically upcast XTextContent->XInterface
+                        // subobject pointer differs for the same object
+                        // (SwXParagraph has multiple XInterface bases).
+                        return uno::Reference<uno::XInterface>(rHeading.xContent,
+                                                               uno::UNO_QUERY);
+                    }
+                }
+            }
+        }
+        return uno::Reference<uno::XInterface>();
+    }
+
+    // Impress: the controller's current page object.
+    const uno::Reference<drawing::XDrawView> xDrawView(xController, uno::UNO_QUERY);
+    if (xDrawView)
+    {
+        if (uno::Reference<drawing::XDrawPage> xPage = xDrawView->getCurrentPage())
+        {
+            rKind = u"slide"_ustr;
+            return uno::Reference<uno::XInterface>(xPage, uno::UNO_QUERY);
+        }
+    }
+    return uno::Reference<uno::XInterface>();
+}
+
+static bool lcl_outlineEntryBoundToView(comphelper::ActivationEntry const& rEntry,
+                                        LibLODocument_Impl* pDocument, SfxViewShell* pViewShell)
+{
+    uno::Reference<uno::XInterface> const xModel(rEntry.xModel.get());
+    uno::Reference<uno::XInterface> const xController(rEntry.xController.get());
+    if (!xModel.is() || !xController.is())
+        return false;
+    const uno::Reference<uno::XInterface> xCurrentModel(pDocument->mxComponent, uno::UNO_QUERY);
+    const uno::Reference<uno::XInterface> xCurrentController(
+        pViewShell ? pViewShell->GetController() : uno::Reference<frame::XController>(),
+        uno::UNO_QUERY);
+    return xCurrentModel.is() && xCurrentController.is()
+           && xModel.get() == xCurrentModel.get()
+           && xController.get() == xCurrentController.get();
+}
+
+/// Phase 1b (acceptance): resolve the validated current-target
+/// candidate to its enumeration index + fingerprint, so the caller can
+/// address the create exactly (index is a guard the engine re-checks,
+/// never identity - the token's witness check above is identity).
+/// Returns false when the candidate is not in the fresh enumeration.
+static bool lcl_outlineCandidateIndex(LibLODocument_Impl* pDocument,
+                                      uno::Reference<uno::XInterface> const& xCandidate,
+                                      OUString const& sKind, sal_Int32& rIndex,
+                                      OUString& rFingerprint)
+{
+    rIndex = -1;
+    rFingerprint = OUString();
+    if (!pDocument || !xCandidate.is())
+        return false;
+    if (sKind == u"heading")
+    {
+        const uno::Reference<css::text::XTextDocument> xTextDoc(
+            pDocument->mxComponent, uno::UNO_QUERY);
+        if (!xTextDoc)
+            return false;
+        bool bFallback = false;
+        const auto aHeadings = lcl_outlineHeadings(
+            xTextDoc, lcl_outlineBookmarkAccess(pDocument->mxComponent), bFallback);
+        for (sal_Int32 i = 0; i < static_cast<sal_Int32>(aHeadings.size()); ++i)
+        {
+            const uno::Reference<uno::XInterface> xHeading(
+                aHeadings[i].xContent, uno::UNO_QUERY);
+            if (xHeading.is() && xHeading.get() == xCandidate.get())
+            {
+                rIndex = i;
+                rFingerprint = lcl_outlineHeadingFingerprint(aHeadings, i);
+                return !rFingerprint.isEmpty();
+            }
+        }
+        return false;
+    }
+    if (sKind == u"slide")
+    {
+        const uno::Reference<drawing::XDrawPagesSupplier> xPages(
+            pDocument->mxComponent, uno::UNO_QUERY);
+        if (!xPages)
+            return false;
+        try
+        {
+            const uno::Reference<container::XIndexAccess> xDrawPages = xPages->getDrawPages();
+            for (sal_Int32 i = 0; xDrawPages.is() && i < xDrawPages->getCount(); ++i)
+            {
+                const uno::Reference<uno::XInterface> xPage(xDrawPages->getByIndex(i),
+                                                            uno::UNO_QUERY);
+                if (xPage.is() && xPage.get() == xCandidate.get())
+                {
+                    rIndex = i;
+                    rFingerprint = lcl_outlineSlideFingerprint(xPages, i);
+                    return !rFingerprint.isEmpty();
+                }
+            }
+        }
+        catch (const uno::Exception&)
+        {
+            return false;
+        }
+    }
+    return false;
+}
+
+/// Phase 1b.1 mint: move this view's recorded Navigator activation
+/// into a single-use token, after revalidating binding, witness
+/// liveness and current-target identity. Empty token id = refusal.
+static OUString lcl_outlineMintTargetToken(LibLODocument_Impl* pDocument,
+                                           SfxViewShell* pViewShell, OUString& rKind,
+                                           sal_Int32& rIndex, OUString& rFingerprint)
+{
+    rKind = OUString();
+    rIndex = -1;
+    rFingerprint = OUString();
+    if (!pDocument || !pViewShell)
+        return OUString();
+    const uno::Reference<uno::XInterface> xModel(pDocument->mxComponent, uno::UNO_QUERY);
+    const uno::Reference<uno::XInterface> xController(pViewShell->GetController(),
+                                                      uno::UNO_QUERY);
+    if (!xModel.is() || !xController.is())
+        return OUString();
+
+    comphelper::ActivationEntry aEntry;
+    if (!comphelper::ActivationRegistry::GetInstance().TakeActivation(xModel, xController, aEntry))
+        return OUString();
+    if (!lcl_outlineEntryBoundToView(aEntry, pDocument, pViewShell) || !aEntry.fIsAlive
+        || !aEntry.fIsAlive())
+        return OUString();
+    OUString sCandidateKind;
+    const uno::Reference<uno::XInterface> xCandidate
+        = lcl_outlineCurrentTargetCandidate(pDocument, pViewShell, sCandidateKind);
+    if (!xCandidate.is() || !aEntry.fIsSameObject || !aEntry.fIsSameObject(xCandidate))
+        return OUString();
+    // The caller addresses the create by index+fingerprint; refuse the
+    // mint when the validated candidate cannot be resolved to either
+    // (fail closed rather than minting an unaddressable token).
+    if (!lcl_outlineCandidateIndex(pDocument, xCandidate, sCandidateKind, rIndex, rFingerprint))
+        return OUString();
+
+    static sal_Int64 nTokenCounter = 0;
+    const OUString sTokenId = u"insp-token-"_ustr + OUString::number(++nTokenCounter);
+    if (!comphelper::ActivationRegistry::GetInstance().StoreToken(sTokenId, std::move(aEntry)))
+        return OUString();
+    rKind = sCandidateKind;
+    return sTokenId;
+}
+
+/// Phase 1b.1 token validation at create time. The token is consumed
+/// (single-use) whether validation passes or fails; the entry is
+/// destroyed here, under the SolarMutex the caller already holds.
+static bool lcl_outlineTokenValid(LibLODocument_Impl* pDocument, SfxViewShell* pViewShell,
+                                  OUString const& sTokenId, OUString const& sExpectedKind)
+{
+    comphelper::ActivationEntry aEntry;
+    if (sTokenId.isEmpty()
+        || !comphelper::ActivationRegistry::GetInstance().TakeToken(sTokenId, aEntry))
+        return false;
+    if (!lcl_outlineEntryBoundToView(aEntry, pDocument, pViewShell) || !aEntry.fIsAlive
+        || !aEntry.fIsAlive())
+        return false;
+    OUString sCandidateKind;
+    const uno::Reference<uno::XInterface> xCandidate
+        = lcl_outlineCurrentTargetCandidate(pDocument, pViewShell, sCandidateKind);
+    return sCandidateKind == sExpectedKind && xCandidate.is() && aEntry.fIsSameObject
+           && aEntry.fIsSameObject(xCandidate);
+}
+
+/// `.inspire:SetOutlineAnchor` write, dispatched by document kind. The
+/// target kind must match the document kind - a heading anchor on a
+/// presentation (or vice versa) is a refused write, never a guess.
+static bool lcl_setOutlineAnchor(const char* pArguments, LibLODocument_Impl* pDocument,
+                          SfxViewShell* pViewShell)
+{
+    OUString sTarget;
+    OUString sGuid;
+    OUString sAction;
+    OUString sExpectedFingerprint;
+    OUString sTokenId;
+    sal_Int32 nIndex = -1;
+    if (!pDocument || !lcl_outlineAnchorArguments(pArguments, sTarget, nIndex, sGuid, sAction,
+                                                  sExpectedFingerprint, sTokenId))
+    {
+        return false;
+    }
+    const bool bCreate = sAction == u"create";
+    if (!bCreate && sAction != u"remove")
+        return false;
+    // Phase 1b.1: a create carrying a target token must revalidate it
+    // (binding, witness identity, liveness, kind) immediately before
+    // writing; the token is consumed either way. Creates without a
+    // token keep the Phase 1a direct protocol (fingerprint-guarded,
+    // fail-closed without a matching expectedFingerprint) solely as
+    // a regression-harness compatibility seam. Production boundary:
+    // application callers MUST always mint and present a token; the
+    // tokenless path exists only for the Phase 1a kit harnesses and
+    // is to be removed once those migrate to the token protocol.
+    if (bCreate && !sTokenId.isEmpty())
+    {
+        const OUString sExpectedKind = sTarget == u"heading" ? u"heading"_ustr : u"slide"_ustr;
+        if (!lcl_outlineTokenValid(pDocument, pViewShell, sTokenId, sExpectedKind))
+            return false;
+    }
+    if (sTarget == u"heading")
+    {
+        return bCreate ? lcl_outlineCreateHeadingAnchor(pDocument, pViewShell, nIndex, sGuid,
+                                                      sExpectedFingerprint)
+                       : lcl_outlineRemoveHeadingAnchor(pDocument, sGuid);
+    }
+    if (sTarget == u"slide")
+    {
+        const uno::Reference<drawing::XDrawPagesSupplier> xPages(pDocument->mxComponent,
+                                                                 uno::UNO_QUERY);
+        if (!xPages || !lcl_outlineIsPresentationDocument(pDocument->mxComponent))
+            return false;
+        return bCreate ? lcl_outlineCreateSlideAnchor(pDocument, xPages, nIndex, sGuid,
+                                                      sExpectedFingerprint)
+                       : lcl_outlineRemoveSlideAnchor(pDocument, xPages, sGuid);
+    }
+    return false;
+}
+
+} // namespace (Inspire outline anchors)
+
 static void doc_postUnoCommand(COKitDocument* pThis, const char* pCommand, const char* pArguments, bool bNotifyWhenFinished)
 {
     comphelper::ProfileZone aZone("doc_postUnoCommand");
@@ -7502,6 +8764,19 @@ static void doc_postUnoCommand(COKitDocument* pThis, const char* pCommand, const
         tools::JsonWriter aJson;
         aJson.put("commandName", pCommand);
         aJson.put("success", bRemoved);
+        lcl_reportSaveResult(pDocument, nView, aJson.finishAndGetAsOString());
+        return;
+    }
+
+    // The outline-anchor writes: module-dispatched by document kind inside
+    // (Writer bookmark anchors, Impress anchor shapes), answered here like
+    // the document-properties writes and verified before success reports.
+    if (aCommand == ".inspire:SetOutlineAnchor")
+    {
+        const bool bWritten = lcl_setOutlineAnchor(pArguments, pDocument, pViewShell);
+        tools::JsonWriter aJson;
+        aJson.put("commandName", pCommand);
+        aJson.put("success", bWritten);
         lcl_reportSaveResult(pDocument, nView, aJson.finishAndGetAsOString());
         return;
     }
@@ -9260,6 +10535,36 @@ static char* doc_getCommandValues(COKitDocument* pThis, const char* pCommand)
         // model this COKitDocument wraps, so Writer, Calc and Impress all
         // take the same path.
         return lcl_getDocumentProperty(pThis, aCommand);
+    }
+    else if (aCommand == ".inspire:GetOutlineAnchors")
+    {
+        // Outline Notes anchor read (Writer headings / Impress slides),
+        // answered here against the model like the property read above:
+        // raw anchor state only, validity is classified by the app.
+        return lcl_getOutlineAnchors(pThis);
+    }
+    else if (aCommand == ".inspire:GetOutlineTargetToken")
+    {
+        // Phase 1b.1 mint: move this view's recorded Navigator
+        // activation into a single-use target token. Stateful by
+        // design (the token id must return to the caller), answered
+        // beside the anchor read. Empty tokenId = refusal.
+        OUString sKind;
+        OUString sFingerprint;
+        sal_Int32 nIndex = -1;
+        const OUString sTokenId = lcl_outlineMintTargetToken(
+            static_cast<LibLODocument_Impl*>(pThis), lcl_getDocumentViewShell(pThis), sKind,
+            nIndex, sFingerprint);
+        tools::JsonWriter aJson;
+        aJson.put("commandName", ".inspire:GetOutlineTargetToken");
+        aJson.put("tokenId", sTokenId);
+        if (!sTokenId.isEmpty())
+        {
+            aJson.put("kind", sKind);
+            aJson.put("index", nIndex);
+            aJson.put("fingerprint", sFingerprint);
+        }
+        return convertOString(aJson.finishAndGetAsOString());
     }
     else if (aCommand.rfind(".inspire:GetRange", 0) == 0
              || aCommand.rfind(".inspire:GetSolverResult", 0) == 0

@@ -87,6 +87,8 @@
 #include <numrule.hxx>
 #include <swundo.hxx>
 #include <ndtxt.hxx>
+#include <unoparagraph.hxx>
+#include <comphelper/activationregistry.hxx>
 #include <PostItMgr.hxx>
 #include <postithelper.hxx>
 
@@ -7020,6 +7022,74 @@ void SwContentTree::CopyOutlineSelections()
     m_pActiveShell->LockView(false);
 }
 
+namespace
+{
+// Phase 1b.1: Navigator activation identity binding for outline rows.
+// The retained SwXParagraph witness is the canonical wrapper for the
+// activated node (node-cached); its internal listener nulls the text
+// node on node destruction, which is how deletion invalidates it.
+void lcl_outlineActivationBind(
+    SwWrtShell* pShell, css::uno::Reference<css::uno::XInterface>& xModel,
+    css::uno::Reference<css::uno::XInterface>& xController)
+{
+    xModel.clear();
+    xController.clear();
+    if (!pShell || !pShell->GetDoc() || !pShell->GetDoc()->GetDocShell())
+        return;
+    xModel.set(pShell->GetDoc()->GetDocShell()->GetModel(), css::uno::UNO_QUERY);
+    xController.set(pShell->GetView().GetController(), css::uno::UNO_QUERY);
+}
+
+void lcl_outlineRecordActivation(SwWrtShell* pShell, SwTextNode* pNode)
+{
+    css::uno::Reference<css::uno::XInterface> xModel;
+    css::uno::Reference<css::uno::XInterface> xController;
+    lcl_outlineActivationBind(pShell, xModel, xController);
+    if (!xModel.is() || !xController.is())
+        return;
+
+    rtl::Reference<SwXParagraph> const xWitness = SwXParagraph::CreateXParagraph(
+        *pShell->GetDoc(), pNode, nullptr, /*nSelStart=*/-1, /*nSelEnd=*/-1);
+
+    // Canonical XInterface identity via query (SwXParagraph has
+    // multiple XInterface bases; a static cast would be ambiguous).
+    const css::uno::Reference<css::text::XTextContent> xWitnessContent(xWitness.get());
+    const css::uno::Reference<css::uno::XInterface> xWitnessIface(xWitnessContent,
+                                                                   css::uno::UNO_QUERY);
+
+    comphelper::ActivationEntry aEntry;
+    aEntry.xModel = cpo::uno::WeakReferenceHelper(xModel);
+    aEntry.xController = cpo::uno::WeakReferenceHelper(xController);
+    aEntry.xWitness = xWitnessIface;
+    aEntry.xPin = std::make_shared<rtl::Reference<SwXParagraph>>(xWitness);
+    aEntry.fIsAlive = [xWitness]() { return xWitness->GetTextNode() != nullptr; };
+    aEntry.fIsSameObject =
+        [xWitnessIface](css::uno::Reference<css::uno::XInterface> const& xCandidate) {
+            // Canonicalize through queryInterface before comparing:
+            // SwXParagraph has multiple XInterface bases, so a
+            // statically upcast XInterface subobject pointer differs
+            // from the canonical query result for the same object
+            // (measured in the real app: same wrapper, pointers
+            // 0x...780 vs 0x...7e8). Identity stays exact - same
+            // underlying object only.
+            const css::uno::Reference<css::uno::XInterface> xCanonical(xCandidate,
+                                                                       css::uno::UNO_QUERY);
+            return xCanonical.is() && xCanonical.get() == xWitnessIface.get();
+        };
+    comphelper::ActivationRegistry::GetInstance().RecordActivation(
+        xModel, xController, std::move(aEntry));
+}
+
+void lcl_outlineClearActivation(SwWrtShell* pShell)
+{
+    css::uno::Reference<css::uno::XInterface> xModel;
+    css::uno::Reference<css::uno::XInterface> xController;
+    lcl_outlineActivationBind(pShell, xModel, xController);
+    if (xModel.is() && xController.is())
+        comphelper::ActivationRegistry::GetInstance().ClearActivation(xModel, xController);
+}
+} // namespace
+
 void SwContentTree::GotoContent(const SwContent* pCnt)
 {
     if (pCnt->GetParent()->GetType() == ContentTypeId::OUTLINE)
@@ -7048,6 +7118,11 @@ void SwContentTree::GotoContent(const SwContent* pCnt)
     m_nLastGotoContentWasOutlinePos = SwOutlineNodes::npos;
     m_sSelectedItem = u""_ustr;
 
+    // Phase 1b.1: any non-outline activation supersedes a previous
+    // outline activation for this shell.
+    if (pCnt->GetParent()->GetType() != ContentTypeId::OUTLINE)
+        lcl_outlineClearActivation(m_pActiveShell);
+
     m_pActiveShell->AssureStdMode();
 
     std::optional<SwPosition> oPosition;
@@ -7069,6 +7144,10 @@ void SwContentTree::GotoContent(const SwContent* pCnt)
                     static_cast<const SwOutlineContent*>(pCnt)->GetOutlinePos();
             m_pActiveShell->GotoOutline(nPos);
             m_nLastGotoContentWasOutlinePos = nPos;
+            // Phase 1b.1: record the exact activated heading witness.
+            if (SwTextNode* pActivatedNode =
+                    m_pActiveShell->GetDoc()->GetNodes().GetOutLineNds()[nPos]->GetTextNode())
+                lcl_outlineRecordActivation(m_pActiveShell, pActivatedNode);
         }
         break;
         case ContentTypeId::TABLE     :

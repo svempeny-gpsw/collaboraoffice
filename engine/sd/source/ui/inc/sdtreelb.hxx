@@ -36,6 +36,7 @@ class SdNavigatorWin;
 class SdrObject;
 class SdrObjList;
 class SdPage;
+class SdrPage;
 struct ImplSVEvent;
 
 namespace sd {
@@ -87,6 +88,14 @@ private:
     /** This flag controls whether to show all pages.
     */
     bool m_bShowAllPages;
+
+    /** Retained references to the page/master-page objects behind the
+        top-level page entries, in tree order (Phase 1b.1 snapshot).
+        Populated by Fill()/AddShapeList() alongside the tree rows;
+        cleared by clear(). Compare-only until live-membership and
+        landed-page validation succeed at activation time.
+    */
+    std::vector<rtl::Reference<SdrPage>> maPageEntryPages;
 
     /**
      * If changing the selection should also result in navigating to the
@@ -388,9 +397,26 @@ public:
     //Mark Current Entry
     void SetSdNavigator(SdNavigatorWin* pNavigator);
 
-    void clear()
+    // Out-of-line: instantiating rtl::Reference<SdrPage> operations in
+    // this header needs the complete SdrPage type, which is not
+    // available to every includer.
+    SD_DLLPUBLIC void clear();
+
+    /** Retained page object for the n-th top-level page/master entry,
+        or nullptr when out of range (Phase 1b.1).
+    */
+    SD_DLLPUBLIC rtl::Reference<SdrPage> GetPageEntryPage(sal_uInt32 nIndex) const;
+
+    /** Retained page object behind the current cursor row, resolved by
+        ordinal correspondence with the snapshot (Phase 1b.1). Returns
+        nullptr when the cursor is not on a top-level page/master row
+        or the snapshot does not line up.
+    */
+    SD_DLLPUBLIC rtl::Reference<SdrPage> GetCursorPageEntryPage() const;
+
+    sal_uInt32 GetPageEntryCount() const
     {
-        m_xTreeView->clear();
+        return static_cast<sal_uInt32>(maPageEntryPages.size());
     }
 
     // nested class to implement the TransferableHelper
