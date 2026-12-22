@@ -1800,6 +1800,20 @@ void ScModelObj::getCommandValues(tools::JsonWriter& rJsonWriter, std::string_vi
             rJsonWriter.put("active", rDoc.IsWriteWindowActive());
         }
     }
+    else if (aCommand.startsWith(".inspire:UndoCount"))
+    {
+        // Phase 2A.4 hosted validation: read-only undo-stack depth for the
+        // structural in-window probe (undo count must not change when a
+        // structural command is refused inside a governed write window).
+        rJsonWriter.put("commandName", ".inspire:UndoCount");
+        if (!pDocShell)
+            return;
+        SfxUndoManager* pUndoManager = pDocShell->GetUndoManager();
+        if (!pUndoManager)
+            return;
+        rJsonWriter.put("count", static_cast<sal_Int64>(pUndoManager->GetUndoActionCount()));
+        rJsonWriter.put("redoCount", static_cast<sal_Int64>(pUndoManager->GetRedoActionCount()));
+    }
     else if (aCommand.startsWith(".inspire:GetRange"))
     {
         // Calc range read for agents. Mirrors the ExtractDocumentStructure
@@ -1829,8 +1843,13 @@ void ScModelObj::getCommandValues(tools::JsonWriter& rJsonWriter, std::string_vi
         ScRange aRange;
         aRange.aStart.SetTab(nSheet >= 0 ? nSheet : nActiveTab);
         aRange.aEnd.SetTab(nSheet >= 0 ? nSheet : nActiveTab);
+        // ParseAny, not Parse: a one-cell read arrives as a bare address
+        // ("J20"), the shape the hosted governed-write validation reads in,
+        // and Parse answers it ZERO (OOo parse wants the colon form), which
+        // would silently widen the read to the sheet's used area — exactly
+        // the misread a destination certification must never see.
         bool bHaveRange = !rangeStr.isEmpty()
-                          && bool(aRange.Parse(rangeStr, rDoc) & ScRefFlags::VALID);
+                          && bool(aRange.ParseAny(rangeStr, rDoc) & ScRefFlags::VALID);
         if (!bHaveRange)
         {
             // No explicit range: read the sheet's used area.
@@ -1846,7 +1865,17 @@ void ScModelObj::getCommandValues(tools::JsonWriter& rJsonWriter, std::string_vi
         SCCOL nEndCol = aRange.aEnd.Col();
         SCROW nEndRow = aRange.aEnd.Row();
         bool bWalkEmpty = false;
-        if (bHaveRange)
+        const double fWalkCells = static_cast<double>(nEndCol - nStartCol + 1)
+                                * static_cast<double>(nEndRow - nStartRow + 1);
+        if (bHaveRange && fWalkCells <= 64.0)
+        {
+            // Small explicit rectangle (the shape a governed single-cell
+            // destination read arrives in): walk exactly what was asked for,
+            // empty cells included. Clamping this to the used area would make
+            // a read past the used area come back "no cells" - which a host
+            // must report as unknown, never as "the destination is empty".
+        }
+        else if (bHaveRange)
         {
             // An explicit rectangle is walked cell by cell below, empty cells
             // included, one JSON struct each. A clicked whole column or row is

@@ -10584,6 +10584,7 @@ static char* doc_getCommandValues(COKitDocument* pThis, const char* pCommand)
         return convertOString(aJson.finishAndGetAsOString());
     }
     else if (aCommand.rfind(".inspire:GetRange", 0) == 0
+             || aCommand.rfind(".inspire:UndoCount", 0) == 0
              || aCommand.rfind(".inspire:GetSolverResult", 0) == 0
              || aCommand.rfind(".inspire:GetParagraphText", 0) == 0
              // Phase 2A.2 research (isolated fork only): exclusive write
