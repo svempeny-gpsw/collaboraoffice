@@ -362,6 +362,12 @@ void ScTabViewShell::ExecProtectTable( SfxRequest& rReq )
 
 void ScTabViewShell::Execute( SfxRequest& rReq )
 {
+    // Phase 2A.3: during an exclusive governed-write window no slot (and
+    // therefore no .uno: structural/user command routed through this view
+    // shell) may mutate the document. The token holder writes exclusively
+    // via .inspire: routes, which do not pass through here.
+    if (GetViewData().GetDocument().IsMutationBlocked())
+        return;
     SfxViewFrame&       rThisFrame  = GetViewFrame();
     SfxBindings&        rBindings   = rThisFrame.GetBindings();
     ScModule* pScMod = ScModule::get();

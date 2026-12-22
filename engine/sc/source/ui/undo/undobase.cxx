@@ -672,6 +672,40 @@ bool ScUndoWrapper::CanRepeat(SfxRepeatTarget& rTarget) const
 
 ScUndoManager::~ScUndoManager() {}
 
+// Phase 2A.2 research (isolated fork only): block undo/redo while the
+// document's exclusive write window is active (even for the token holder;
+// rollback inside a window uses .inspire:RollbackCell, not Undo).
+bool ScUndoManager::Undo()
+{
+    if (mpGuardDocShell && mpGuardDocShell->GetDocument().IsMutationBlocked())
+        return false;
+    return SdrUndoManager::Undo();
+}
+
+bool ScUndoManager::Redo()
+{
+    if (mpGuardDocShell && mpGuardDocShell->GetDocument().IsMutationBlocked())
+        return false;
+    return SdrUndoManager::Redo();
+}
+
+// .uno:Undo/.uno:Redo view dispatch enters through these context forms on
+// an ScUndoManager* (ScTabViewShell::ExecuteUndo), bypassing Undo()/Redo();
+// they hide SfxUndoManager's non-virtual protected entry points.
+bool ScUndoManager::UndoWithContext(SfxUndoContext& rContext)
+{
+    if (mpGuardDocShell && mpGuardDocShell->GetDocument().IsMutationBlocked())
+        return false;
+    return SfxUndoManager::UndoWithContext(rContext);
+}
+
+bool ScUndoManager::RedoWithContext(SfxUndoContext& rContext)
+{
+    if (mpGuardDocShell && mpGuardDocShell->GetDocument().IsMutationBlocked())
+        return false;
+    return SfxUndoManager::RedoWithContext(rContext);
+}
+
 /**
  * Checks if the topmost undo action owned by pView is independent from the topmost action undo
  * action.

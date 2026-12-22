@@ -58,6 +58,9 @@
 #include <toolkit/awt/vclxdevice.hxx>
 
 #include <float.h>
+#include <cmath>
+#include <editeng/editobj.hxx>
+#include <editutil.hxx>
 
 #include <com/sun/star/beans/PropertyAttribute.hpp>
 #include <com/sun/star/util/Date.hpp>
@@ -112,6 +115,8 @@
 #include <formulagroup.hxx>
 #include <simpleformulacalc.hxx>
 #include <formulacell.hxx>
+#include <attrib.hxx>
+#include <patattr.hxx>
 #include <tools/JsonPath.hxx>
 #include <rtl/math.hxx>
 #include <tools/urlobj.hxx>
@@ -1450,6 +1455,57 @@ bool ScModelObj::supportsCommand(std::u16string_view rCommand)
            || rCommand == u"GetRange" || rCommand == u"GetSolverResult";
 }
 
+// Phase 2A.3: governed writes are an explicit host opt-in. The exclusive
+// write window, the token enforcement and the save guard only engage when
+// the host set INSPIRE_GOVERNED_WRITES in the engine's environment (test
+// configuration / hosted validation). Normal production configurations
+// never set it, so their existing tokenless routes (e.g. the AI table
+// write) behave exactly as in the shipped engine — while no governed
+// window can ever be acquired there either, so nothing governed is
+// silently half-enabled.
+static bool lcl_governedWritesEnabled()
+{
+    static const bool bEnabled = getenv("INSPIRE_GOVERNED_WRITES") != nullptr;
+    return bEnabled;
+}
+
+// Phase 2A.3 save-path guard, called from desktop/source/lib/init.cxx
+// doc_saveAs (COKit saveAs uses storeToURL/storeAsURL — save-a-copy —
+// which never reaches ScDocShell::Save/SaveAs). Returns true when the
+// given UNO model is a Calc document whose exclusive governed-write
+// window is active, i.e. its in-flight state is unverified and must not
+// be persisted.
+extern "C" __attribute__((visibility("default"))) bool inspireCalcWriteWindowActive(const void* pUnoModel)
+{
+    if (!pUnoModel)
+        return false;
+    const ScModelObj* pModel
+        = dynamic_cast<const ScModelObj*>(static_cast<const css::uno::XInterface*>(
+            const_cast<void*>(pUnoModel)));
+    if (!pModel)
+        return false;
+    return pModel->GetDocument()->IsWriteWindowActive();
+}
+
+// Phase 2A.3 model-level save guard: any persistence of this document
+// while its governed exclusive write window is active is refused with an
+// exception (the caller sees a failed save; nothing is written).
+void ScModelObj::storeAsURL( const OUString& sURL,
+                             const cpo::uno::Sequence< css::beans::PropertyValue >& seqArguments )
+{
+    if (GetDocument()->IsWriteWindowActive())
+        throw css::uno::RuntimeException(u"exclusive governed-write window active: save refused"_ustr, *this);
+    SfxBaseModel::storeAsURL(sURL, seqArguments);
+}
+
+void ScModelObj::storeToURL( const OUString& sURL,
+                             const cpo::uno::Sequence< css::beans::PropertyValue >& seqArguments )
+{
+    if (GetDocument()->IsWriteWindowActive())
+        throw css::uno::RuntimeException(u"exclusive governed-write window active: save refused"_ustr, *this);
+    SfxBaseModel::storeToURL(sURL, seqArguments);
+}
+
 void ScModelObj::getCommandValues(tools::JsonWriter& rJsonWriter, std::string_view rCommand)
 {
     OString aCommand(rCommand);
@@ -1689,6 +1745,61 @@ void ScModelObj::getCommandValues(tools::JsonWriter& rJsonWriter, std::string_vi
     {
         writeSolverOutcome(rJsonWriter);
     }
+    else if (aCommand.startsWith(".inspire:GetEngineBuildId"))
+    {
+        // Phase 2A.3 candidate-engine identity: the host verifies this exact
+        // string before enabling governed writes; the shipped engine does
+        // not answer this command at all.
+        rJsonWriter.put("buildId", "MANUSCRIPT-2A3-CANDIDATE-1");
+    }
+
+    else if (aCommand.startsWith(".inspire:BeginExclusiveWrite")
+             || aCommand.startsWith(".inspire:EndExclusiveWrite")
+             || aCommand.startsWith(".inspire:WriteWindowStatus"))
+    {
+        // Phase 2A.2 research (isolated fork only): document-scoped
+        // exclusive write window token lifecycle.
+        const bool bBegin = aCommand.startsWith(".inspire:BeginExclusiveWrite");
+        const bool bEnd = aCommand.startsWith(".inspire:EndExclusiveWrite");
+        rJsonWriter.put("commandName",
+                        bBegin ? ".inspire:BeginExclusiveWrite"
+                               : (bEnd ? ".inspire:EndExclusiveWrite"
+                                       : ".inspire:WriteWindowStatus"));
+        if (!pDocShell)
+            return;
+        ScDocument& rDoc = pDocShell->GetDocument();
+        const std::map<OUString, OUString> aArgs
+            = KitHelper::parseCommandParameters(OUString::fromUtf8(aCommand));
+        if (bBegin)
+        {
+            sal_Int64 nTimeoutMs = 30000;
+            if (auto it = aArgs.find(u"timeoutMs"_ustr); it != aArgs.end())
+                nTimeoutMs = it->second.toInt64();
+            if (nTimeoutMs < 100)
+                nTimeoutMs = 100;
+            if (nTimeoutMs > 120000)
+                nTimeoutMs = 120000;
+            OUString aToken;
+            // Phase 2A.3: windows can only be acquired in governed mode.
+            const bool bOk = lcl_governedWritesEnabled()
+                             && rDoc.AcquireWriteWindow(aToken, nTimeoutMs);
+            rJsonWriter.put("active", bOk);
+            if (bOk)
+                rJsonWriter.put("token", aToken);
+        }
+        else if (bEnd)
+        {
+            OUString aToken;
+            if (auto it = aArgs.find(u"token"_ustr); it != aArgs.end())
+                aToken = it->second;
+            rJsonWriter.put("released", rDoc.ReleaseWriteWindow(aToken));
+            rJsonWriter.put("active", rDoc.IsWriteWindowActive());
+        }
+        else
+        {
+            rJsonWriter.put("active", rDoc.IsWriteWindowActive());
+        }
+    }
     else if (aCommand.startsWith(".inspire:GetRange"))
     {
         // Calc range read for agents. Mirrors the ExtractDocumentStructure
@@ -1830,6 +1941,50 @@ void ScModelObj::getCommandValues(tools::JsonWriter& rJsonWriter, std::string_vi
                         rJsonWriter.put("type", "empty");
                         break;
                     }
+                }
+
+                // Phase 2A.1 fork (isolated test build): destination-state
+                // fields. Every field is always emitted by this build, so a
+                // host reading this build never has to guess whether absence
+                // means false (a shipped-binary host must treat absence as
+                // unknown -- see Phase 2A destination report).
+                {
+                    bool bMergeAnchor = false;
+                    bool bMergeCovered = false;
+                    bool bCellProt = false;
+                    sal_uInt32 nValidHandle = 0;
+                    sal_Int64 nMergeCols = 1;
+                    sal_Int64 nMergeRows = 1;
+                    if (const ScPatternAttr* pPat = rDoc.GetPattern(aAddr))
+                    {
+                        const ScMergeAttr& rMA = pPat->GetItem(ATTR_MERGE);
+                        if (rMA.IsMerged())
+                        {
+                            bMergeAnchor = true;
+                            nMergeCols = rMA.GetColMerge();
+                            nMergeRows = rMA.GetRowMerge();
+                        }
+                        if (!bMergeAnchor
+                            && pPat->GetItem(ATTR_MERGE_FLAG).IsOverlapped())
+                            bMergeCovered = true;
+                        bCellProt = pPat->GetItem(ATTR_PROTECTION).GetProtection();
+                        nValidHandle = pPat->GetItem(ATTR_VALIDDATA).GetValue();
+                    }
+                    rJsonWriter.put("mergeAnchor", bMergeAnchor);
+                    rJsonWriter.put("mergeCovered", bMergeCovered);
+                    rJsonWriter.put("mergeCols", nMergeCols);
+                    rJsonWriter.put("mergeRows", nMergeRows);
+                    rJsonWriter.put("rowHidden", rDoc.RowHidden(nRow, nTab));
+                    rJsonWriter.put("colHidden", rDoc.ColHidden(nCol, nTab));
+                    rJsonWriter.put("cellProtected", bCellProt);
+                    rJsonWriter.put("hasValidation", nValidHandle != 0);
+                    bool bArray = false;
+                    if (eType == CELLTYPE_FORMULA)
+                    {
+                        if (ScFormulaCell* pFC2 = rDoc.GetFormulaCell(aAddr))
+                            bArray = pFC2->GetMatrixFlag() != ScMatrixMode::NONE;
+                    }
+                    rJsonWriter.put("arrayFormula", bArray);
                 }
             }
         }
@@ -2334,12 +2489,112 @@ bool ScModelObj::postInspireCommand(std::string_view rCommand)
     const OString aCommand(rCommand.data(), rCommand.size());
     if (aCommand.startsWith(".inspire:Solve"))
         return solveFromCommand(rCommand);
-    if (!aCommand.startsWith(".inspire:SetRange"))
+    const bool bIsSetRange = aCommand.startsWith(".inspire:SetRange");
+    const bool bIsRollbackCell = aCommand.startsWith(".inspire:RollbackCell");
+    if (!bIsSetRange && !bIsRollbackCell && aCommand != ".inspire:ClearRedo")
         return false;
 
     if (!pDocShell)
     {
         return false;
+    }
+
+    if (aCommand == ".inspire:ClearRedo") // Phase 2A.2 R1 research probe (fork only)
+    {
+        pDocShell->GetUndoManager()->ClearRedo();
+        return true;
+    }
+
+    if (bIsRollbackCell)
+    {
+        // Phase 2A.2 research (isolated fork only): compensating restore used
+        // to roll back a token-holder write WITHOUT .uno:Undo, so the rolled-
+        // back action is buried under this new undo entry ("Rollback Cell")
+        // instead of landing on the redo stack. Requires an active window
+        // and its token. Prior state supplied by the host as a typed node
+        // ({"t":"empty"} | {"t":"text","v":...} | {"t":"n","v":...} |
+        // {"t":"f","v":"=..."}).
+        const std::map<OUString, OUString> aRbArgs
+            = KitHelper::parseCommandParameters(OUString::fromUtf8(rCommand));
+        OUString aToken, aRangeStr, aNodeStr;
+        if (auto it = aRbArgs.find(u"token"_ustr); it != aRbArgs.end())
+            aToken = it->second;
+        if (auto it = aRbArgs.find(u"range"_ustr); it != aRbArgs.end())
+            aRangeStr = it->second;
+        if (auto it = aRbArgs.find(u"a1"_ustr); it != aRbArgs.end())
+            aNodeStr = it->second;
+        ScDocument& rDoc = pDocShell->GetDocument();
+        if (aRangeStr.isEmpty() || aNodeStr.isEmpty())
+            return false;
+        // Phase 2A.3: rollback is governed-only. When governed writes are
+        // enabled the token is always required (fail closed); when they are
+        // disabled no window can ever have been acquired, so the token
+        // validation fails and the rollback is refused.
+        if (!lcl_governedWritesEnabled() && !rDoc.IsWriteWindowActive())
+            return false;
+        if (!rDoc.ValidateWriteWindowToken(aToken))
+            return false;
+        ScTabViewShell* pViewShell = pDocShell->GetBestViewShell(false);
+        const SCTAB nActiveTab = pViewShell ? pViewShell->GetViewData().GetTabNumber() : SCTAB(0);
+        ScRange aRange;
+        aRange.aStart.SetTab(nActiveTab);
+        aRange.aEnd.SetTab(nActiveTab);
+        if (!(aRange.ParseAny(aRangeStr, rDoc) & ScRefFlags::VALID))
+            return false;
+        const ScAddress aAddr = aRange.aStart;
+        const auto oNode = tools::JsonPath::parse(OUStringToOString(aNodeStr, RTL_TEXTENCODING_UTF8));
+        if (!oNode)
+            return false;
+        const auto oType = oNode->getString("t");
+        if (!oType)
+            return false;
+        ScDocFunc& rFunc = pDocShell->GetDocFunc();
+        SfxUndoManager* pUndoMgr = pDocShell->GetUndoManager();
+        ViewShellId nViewShellId(-1);
+        if (pViewShell)
+            nViewShellId = pViewShell->GetViewShellId();
+        rDoc.BeginAuthorizedWrite();
+        if (pUndoMgr)
+            pUndoMgr->EnterListAction(u"Rollback Cell"_ustr, u"Rollback Cell"_ustr, 0,
+                                      nViewShellId);
+        bool bOk = true;
+        if (*oType == "empty")
+        {
+            ScMarkData aMark(rDoc.GetSheetLimits());
+            aMark.SelectTable(aAddr.Tab(), true);
+            aMark.SetMarkArea(ScRange(aAddr));
+            bOk = rFunc.DeleteContents(aMark, InsertDeleteFlags::ALL, true, true);
+        }
+        else if (*oType == "text")
+        {
+            const OUString aStr = OStringToOUString(
+                oNode->getString("v").value_or(OString()), RTL_TEXTENCODING_UTF8);
+            ScFieldEditEngine& rEngine = rDoc.GetEditEngine();
+            rEngine.SetTextCurrentDefaults(aStr);
+            std::unique_ptr<EditTextObject> pEditText(rEngine.CreateTextObject());
+            bOk = rFunc.SetEditCell(aAddr, *pEditText, /*bRecord*/ true);
+        }
+        else if (*oType == "n")
+        {
+            bOk = rFunc.SetValueCell(aAddr, oNode->getDouble("v").value_or(0.0),
+                                     /*bRecord*/ true);
+        }
+        else if (*oType == "f")
+        {
+            const OUString aStr = OStringToOUString(
+                oNode->getString("v").value_or(OString()), RTL_TEXTENCODING_UTF8);
+            bOk = rFunc.SetFormulaCell(
+                aAddr,
+                new ScFormulaCell(rDoc, aAddr, aStr.copy(1),
+                                  formula::FormulaGrammar::GRAM_ENGLISH_XL_A1),
+                /*bRecord*/ true);
+        }
+        else
+            bOk = false;
+        if (pUndoMgr)
+            pUndoMgr->LeaveListAction();
+        rDoc.EndAuthorizedWrite();
+        return bOk;
     }
 
     const std::map<OUString, OUString> aArgs
@@ -2393,6 +2648,91 @@ bool ScModelObj::postInspireCommand(std::string_view rCommand)
         return false;
     }
 
+    // Phase 2A.1 fork (isolated test build): whole-grid pre-validation.
+    // Typed nodes {"t":"text"|"n"|"f","v":...} are the governed path;
+    // legacy scalars keep shipped behaviour except that null-like/empty
+    // legacy nodes and out-of-bounds cells now reject the WHOLE call before
+    // any mutation (shipped behaviour silently skipped/stored them).
+    // Note: boost::property_tree cannot distinguish JSON null from "" or
+    // boolean true from string "true"; both collapse to empty/"true" data.
+    // The fork therefore rejects empty-data legacy nodes outright and the
+    // host guard (not this layer) remains responsible for bool rejection.
+    {
+        for (size_t i = 0; i < nRows; ++i)
+        {
+            const auto oRowPre = oValues->at(std::to_string(i));
+            if (!oRowPre)
+                continue;
+            const size_t nColsPre = oRowPre->getSize().value_or(0);
+            for (size_t j = 0; j < nColsPre; ++j)
+            {
+                const SCCOL nColPre = aRange.aStart.Col() + static_cast<SCCOL>(j);
+                const SCROW nRowPre = aRange.aStart.Row() + static_cast<SCROW>(i);
+                if (nColPre > MAXCOL || nRowPre > MAXROW)
+                    return false;
+                const auto oCellPre = oRowPre->at(std::to_string(j));
+                if (!oCellPre)
+                    continue;
+                if (oCellPre->has("t"))
+                {
+                    const auto oType = oCellPre->getString("t");
+                    if (!oType || !oCellPre->has("v"))
+                        return false;
+                    if (*oType == "text")
+                    {
+                        const auto oV = oCellPre->getString("v");
+                        if (!oV || oV->isEmpty())
+                            return false;
+                    }
+                    else if (*oType == "n")
+                    {
+                        const auto oV = oCellPre->getDouble("v");
+                        if (!oV || !std::isfinite(*oV))
+                            return false;
+                    }
+                    else if (*oType == "f")
+                    {
+                        const auto oV = oCellPre->getString("v");
+                        if (!oV || !oV->startsWith("="))
+                            return false;
+                    }
+                    else
+                        return false;
+                }
+                else if (oCellPre->tree().data().empty() && oCellPre->tree().empty())
+                {
+                    return false;
+                }
+                else if (oCellPre->tree().data() == "null")
+                {
+                    // boost::property_tree stores JSON null and the string
+                    // "null" identically; reject the ambiguous legacy shape
+                    // (typed {"t":"text","v":"null"} remains available).
+                    return false;
+                }
+            }
+        }
+    }
+
+    // Phase 2A.3 candidate: SetRange requires an active exclusive window
+    // and its exact token whenever governed writes are enabled. There is no
+    // legacy fallback inside governed mode — a missing, invalid, expired or
+    // foreign token, or no window at all, is rejection before any cell is
+    // touched (fail closed). Normal production configurations do not enable
+    // governed mode (INSPIRE_GOVERNED_WRITES), so their pre-existing
+    // tokenless routes behave exactly as before; in those configurations no
+    // exclusive window can ever be acquired, so no governed guarantee is
+    // silently absent — the capability is simply off.
+    const bool bWindowActive = rDoc.IsWriteWindowActive();
+    if (lcl_governedWritesEnabled() || bWindowActive)
+    {
+        OUString aToken;
+        if (auto it = aArgs.find(u"token"_ustr); it != aArgs.end())
+            aToken = it->second;
+        if (!rDoc.ValidateWriteWindowToken(aToken))
+            return false;
+    }
+
     // The whole write is one undoable step so an agent's single tool call maps
     // to a single undo entry (matches the Writer routes' EnterListAction bracket).
     ScDocFunc& rFunc = pDocShell->GetDocFunc();
@@ -2401,6 +2741,8 @@ bool ScModelObj::postInspireCommand(std::string_view rCommand)
     ViewShellId nViewShellId(-1);
     if (pViewShell)
         nViewShellId = pViewShell->GetViewShellId();
+    if (bWindowActive)
+        rDoc.BeginAuthorizedWrite();
     if (pUndoMgr)
         pUndoMgr->EnterListAction(aUndo, aUndo, 0, nViewShellId);
 
@@ -2421,6 +2763,42 @@ bool ScModelObj::postInspireCommand(std::string_view rCommand)
             if (nCol > MAXCOL || nRow > MAXROW)
                 continue;
             const ScAddress aAddr(nCol, nRow, nTab);
+
+            // Phase 2A.1 fork: typed nodes. "text" stores literal text via
+            // the edit-cell path (the multiline route), which never runs
+            // ParseString interpretation; "="-leading text stays literal.
+            if (oCell->has("t"))
+            {
+                const auto oType = oCell->getString("t");
+                if (oType && *oType == "text")
+                {
+                    const OUString aStr = OStringToOUString(
+                        oCell->getString("v").value_or(OString()), RTL_TEXTENCODING_UTF8);
+                    ScFieldEditEngine& rEngine = rDoc.GetEditEngine();
+                    rEngine.SetTextCurrentDefaults(aStr);
+                    std::unique_ptr<EditTextObject> pEditText(rEngine.CreateTextObject());
+                    rFunc.SetEditCell(aAddr, *pEditText, /*bRecord*/ true);
+                    continue;
+                }
+                if (oType && *oType == "n")
+                {
+                    rFunc.SetValueCell(aAddr, oCell->getDouble("v").value_or(0.0),
+                                       /*bRecord*/ true);
+                    continue;
+                }
+                if (oType && *oType == "f")
+                {
+                    const OUString aStr = OStringToOUString(
+                        oCell->getString("v").value_or(OString()), RTL_TEXTENCODING_UTF8);
+                    rFunc.SetFormulaCell(
+                        aAddr,
+                        new ScFormulaCell(rDoc, aAddr, aStr.copy(1),
+                                          formula::FormulaGrammar::GRAM_ENGLISH_XL_A1),
+                        /*bRecord*/ true);
+                    continue;
+                }
+                continue;
+            }
 
             // Numeric literal -> numeric cell. String -> text, or a formula when
             // it starts with '='. (A quoted number like "007" is therefore best
@@ -2451,6 +2829,8 @@ bool ScModelObj::postInspireCommand(std::string_view rCommand)
 
     if (pUndoMgr)
         pUndoMgr->LeaveListAction();
+    if (bWindowActive)
+        rDoc.EndAuthorizedWrite();
 
     return true;
 }
@@ -6569,3 +6949,5 @@ bool SAL_CALL ScScenariosObj::hasByName( const OUString& aName )
 }
 
 /* vim:set shiftwidth=4 softtabstop=4 expandtab: */
+
+// Phase2A1 build-probe comment

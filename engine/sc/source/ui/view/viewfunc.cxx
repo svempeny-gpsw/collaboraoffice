@@ -785,6 +785,8 @@ void ScViewFunc::EnterData( SCCOL nCol, SCROW nRow, SCTAB nTab,
                             bool bAutoDynamicArray )
 {
     ScDocument& rDoc = GetViewData().GetDocument();
+    if (rDoc.IsMutationBlocked()) // Phase 2A.2 research fork guard
+        return;
     ScMarkData aMark(GetViewData().GetMarkData());
     bool bRecord = rDoc.IsUndoEnabled();
 
@@ -835,6 +837,8 @@ void ScViewFunc::EnterValue( SCCOL nCol, SCROW nRow, SCTAB nTab, const double& r
 
     if (!pDocSh)
         return;
+    if (rDoc.IsMutationBlocked()) // Phase 2A.2 research fork guard
+        return;
 
     bool bUndo(rDoc.IsUndoEnabled());
     ScDocShellModificator aModificator( *pDocSh );
@@ -880,6 +884,8 @@ void ScViewFunc::EnterData( SCCOL nCol, SCROW nRow, SCTAB nTab,
     ScDocShell* pDocSh = GetViewData().GetDocShell();
     ScMarkData& rMark = GetViewData().GetMarkData();
     ScDocument& rDoc = pDocSh->GetDocument();
+    if (rDoc.IsMutationBlocked()) // Phase 2A.2 research fork guard
+        return;
     bool bRecord = rDoc.IsUndoEnabled();
 
     ScDocShellModificator aModificator( *pDocSh );

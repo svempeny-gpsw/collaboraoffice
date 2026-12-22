@@ -420,6 +420,11 @@ private:
     ScCalcConfig        maCalcConfig;
 
     ScUndoManager*     mpUndoManager;
+    // Phase 2A.2 research (isolated fork only): document-scoped exclusive
+    // write window state. Token empty = no window. See IsMutationBlocked().
+    OUString maWriteWindowToken;
+    sal_Int64 mnWriteWindowDeadlineMs = 0;
+    sal_Int32 mnAuthorizedWriteDepth = 0;
     std::unique_ptr<ScFieldEditEngine>  mpEditEngine;                   // uses pEditPool from xPoolHelper
     std::unique_ptr<ScNoteEditEngine>   mpNoteEngine;                   // uses pEditPool from xPoolHelper
     ScDocShell*     mpShell;
@@ -2816,6 +2821,15 @@ public:
     formula::FormulaGrammar::Grammar  GetStorageGrammar() const { return eStorageGrammar; }
 
     SC_DLLPUBLIC ScUndoManager* GetUndoManager();
+
+    // Phase 2A.2 research (isolated fork only): exclusive write window.
+    bool IsWriteWindowActive() const;
+    bool IsMutationBlocked() const { return IsWriteWindowActive() && mnAuthorizedWriteDepth == 0; }
+    bool AcquireWriteWindow(OUString& rTokenOut, sal_Int64 nTimeoutMs);
+    bool ReleaseWriteWindow(const OUString& rToken);
+    bool ValidateWriteWindowToken(const OUString& rToken);
+    void BeginAuthorizedWrite() { ++mnAuthorizedWriteDepth; }
+    void EndAuthorizedWrite() { if (mnAuthorizedWriteDepth > 0) --mnAuthorizedWriteDepth; }
     bool                         IsInVBAMode() const;
     ScRowBreakIterator*          GetRowBreakIterator(SCTAB nTab) const;
 

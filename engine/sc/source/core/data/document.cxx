@@ -33,6 +33,8 @@
 #include <tools/urlobj.hxx>
 #include <sal/log.hxx>
 #include <osl/diagnose.h>
+#include <osl/time.h>
+#include <rtl/uuid.h>
 
 #include <com/sun/star/text/WritingMode2.hpp>
 #include <com/sun/star/script/vba/XVBACompatibility.hpp>
@@ -495,6 +497,9 @@ void ScDocument::InvalidateStreamOnSave()
 bool ScDocument::InsertTab(
     SCTAB nPos, const OUString& rName, bool bExternalDocument, bool bUndoDeleteTab )
 {
+    // Phase 2A.3: no sheet-structure mutation during an exclusive write window.
+    if (IsMutationBlocked())
+        return false;
     // auto-accept any in-process input to prevent move the cell into next sheet in online.
     if (comphelper::COKit::isActive())
         if (ScModule* mod = ScModule::get(); !mod->IsFormulaMode())
@@ -590,6 +595,9 @@ bool ScDocument::InsertTab(
 bool ScDocument::InsertTabs( SCTAB nPos, const std::vector<OUString>& rNames,
             bool bNamesValid )
 {
+    // Phase 2A.3: no sheet-structure mutation during an exclusive write window.
+    if (IsMutationBlocked())
+        return false;
     SCTAB nNewSheets = static_cast<SCTAB>(rNames.size());
     SCTAB nTabCount = GetTableCount();
     bool bValid = bNamesValid || ValidTab(nTabCount+nNewSheets);
@@ -672,6 +680,9 @@ bool ScDocument::InsertTabs( SCTAB nPos, const std::vector<OUString>& rNames,
 
 bool ScDocument::DeleteTab( SCTAB nTab )
 {
+    // Phase 2A.3: no sheet-structure mutation during an exclusive write window.
+    if (IsMutationBlocked())
+        return false;
     bool bValid = false;
     if (HasTable(nTab))
     {
@@ -792,6 +803,9 @@ bool ScDocument::DeleteTab( SCTAB nTab )
 
 bool ScDocument::DeleteTabs( SCTAB nTab, SCTAB nSheets )
 {
+    // Phase 2A.3: no sheet-structure mutation during an exclusive write window.
+    if (IsMutationBlocked())
+        return false;
     bool bValid = false;
     if (HasTable(nTab) && (nTab + nSheets) <= GetTableCount())
     {
@@ -943,6 +957,9 @@ void ScDocument::UpdateQueryTables(const sc::RefUpdateMoveTabContext& rCxt)
 
 bool ScDocument::RenameTab( SCTAB nTab, const OUString& rName, bool bExternalDocument )
 {
+    // Phase 2A.3: no sheet-structure mutation during an exclusive write window.
+    if (IsMutationBlocked())
+        return false;
     bool bValid = false;
     SCTAB i;
     if (HasTable(nTab))
@@ -3691,6 +3708,8 @@ void ScDocument::FillTabMarked( SCTAB nSrcTab, const ScMarkData& rMark,
 bool ScDocument::SetString( SCCOL nCol, SCROW nRow, SCTAB nTab, const OUString& rString,
                             const ScSetStringParam* pParam )
 {
+    if (IsMutationBlocked()) // Phase 2A.2 research fork guard
+        return false;
     ScTable* pTab = FetchTable(nTab);
     if (!pTab)
         return false;
@@ -3728,12 +3747,16 @@ bool ScDocument::SetEditText( const ScAddress& rPos, std::unique_ptr<EditTextObj
 
 void ScDocument::SetEditText( const ScAddress& rPos, const EditTextObject& rEditText, const SfxItemPool* pEditPool )
 {
+    if (IsMutationBlocked()) // Phase 2A.2 research fork guard
+        return;
     if (ScTable* pTable = FetchTable(rPos.Tab()))
         pTable->SetEditText(rPos.Col(), rPos.Row(), rEditText, pEditPool);
 }
 
 void ScDocument::SetEditText( const ScAddress& rPos, const OUString& rStr )
 {
+    if (IsMutationBlocked()) // Phase 2A.2 research fork guard
+        return;
     if (ScTable* pTable = FetchTable(rPos.Tab()))
     {
         ScFieldEditEngine& rEngine = GetEditEngine();
@@ -3788,6 +3811,8 @@ void ScDocument::SetValue( SCCOL nCol, SCROW nRow, SCTAB nTab, const double& rVa
 
 void ScDocument::SetValue( const ScAddress& rPos, double fVal )
 {
+    if (IsMutationBlocked()) // Phase 2A.2 research fork guard
+        return;
     ScTable* pTab = FetchTable(rPos.Tab());
     if (!pTab)
         return;
@@ -6601,10 +6626,59 @@ ScUndoManager* ScDocument::GetUndoManager()
 
         ScUndoManager* pUndoManager = new ScUndoManager;
         pUndoManager->SetDocShell(GetDocumentShell());
+        pUndoManager->SetGuardDocShell(GetDocumentShell()); // Phase 2A.2 research fork
         mpUndoManager = pUndoManager;
     }
 
     return mpUndoManager;
+}
+
+// Phase 2A.2 research (isolated fork only): exclusive write window.
+namespace
+{
+sal_Int64 lclWriteWindowNowMs()
+{
+    TimeValue aTime;
+    osl_getSystemTime(&aTime);
+    return sal_Int64(aTime.Seconds) * 1000 + sal_Int64(aTime.Nanosec) / 1000000;
+}
+}
+
+bool ScDocument::IsWriteWindowActive() const
+{
+    return !maWriteWindowToken.isEmpty() && lclWriteWindowNowMs() < mnWriteWindowDeadlineMs;
+}
+
+bool ScDocument::AcquireWriteWindow(OUString& rTokenOut, sal_Int64 nTimeoutMs)
+{
+    if (IsWriteWindowActive())
+        return false;
+    if (nTimeoutMs <= 0)
+        nTimeoutMs = 30000;
+    static sal_Int64 nTokenCounter = 0;
+    ++nTokenCounter;
+    rTokenOut = "WW" + OUString::number(lclWriteWindowNowMs()) + "-"
+                + OUString::number(nTokenCounter) + "-"
+                + OUString::number(sal_IntPtr(this));
+    maWriteWindowToken = rTokenOut;
+    mnWriteWindowDeadlineMs = lclWriteWindowNowMs() + nTimeoutMs;
+    mnAuthorizedWriteDepth = 0;
+    return true;
+}
+
+bool ScDocument::ReleaseWriteWindow(const OUString& rToken)
+{
+    if (maWriteWindowToken.isEmpty() || rToken != maWriteWindowToken)
+        return false;
+    maWriteWindowToken.clear();
+    mnWriteWindowDeadlineMs = 0;
+    mnAuthorizedWriteDepth = 0;
+    return true;
+}
+
+bool ScDocument::ValidateWriteWindowToken(const OUString& rToken)
+{
+    return IsWriteWindowActive() && rToken == maWriteWindowToken;
 }
 
 ScRowBreakIterator* ScDocument::GetRowBreakIterator(SCTAB nTab) const

@@ -15,6 +15,15 @@
 #include <config_buildconfig.h>
 #include <config_cairo_rgba.h>
 #include <config_features.h>
+// LOCAL BUILD (MS-101 bundled engine): this tree is configured without
+// QuickJS, but the shipped Scenario Manager executes JS-UNO scripts
+// through lo_executeScript, which is stubbed to an error under
+// HAVE_FEATURE_QUICKJS=0. Enable it for this translation unit only -
+// config_features.h is include-guarded, so the redefinition sticks
+// here without forcing a world rebuild. The matching link change is
+// in desktop/Library_sofficeapp.mk (jsuno unconditional).
+#undef HAVE_FEATURE_QUICKJS
+#define HAVE_FEATURE_QUICKJS 1
 #include <config_vclplug.h>
 #include <editeng/unolingu.hxx>
 #include <boost/property_tree/ptree_fwd.hpp>
@@ -304,6 +313,8 @@
 #include <unotools/searchopt.hxx>
 #include <unotools/useroptions.hxx>
 #include <vcl/settings.hxx>
+
+#include <dlfcn.h>
 
 #include <officecfg/Setup.hxx>
 #include <com/sun/star/ui/XAcceleratorConfiguration.hpp>
@@ -4048,6 +4059,12 @@ static int doc_saveAs(COKitDocument* pThis, const char* sUrl, const char* pForma
     SetLastExceptionMsg();
 
     LibLODocument_Impl* pDocument = static_cast<LibLODocument_Impl*>(pThis);
+
+    // Phase 2A.3: refuse persistence while a governed exclusive write
+    // window is active — the in-flight state is unverified. Enforced at
+    // the model layer (ScModelObj::storeToURL/storeAsURL override in
+    // sc), which throws for Calc documents in that state; the try/catch
+    // below turns that into a false return.
 
     OUString sFormat = getUString(pFormat);
     OUString aURL(getAbsoluteURL(sUrl));
@@ -10568,7 +10585,15 @@ static char* doc_getCommandValues(COKitDocument* pThis, const char* pCommand)
     }
     else if (aCommand.rfind(".inspire:GetRange", 0) == 0
              || aCommand.rfind(".inspire:GetSolverResult", 0) == 0
-             || aCommand.rfind(".inspire:GetParagraphText", 0) == 0)
+             || aCommand.rfind(".inspire:GetParagraphText", 0) == 0
+             // Phase 2A.2 research (isolated fork only): exclusive write
+             // window commands live in ScModelObj::getCommandValues too.
+             || aCommand.rfind(".inspire:BeginExclusiveWrite", 0) == 0
+             || aCommand.rfind(".inspire:EndExclusiveWrite", 0) == 0
+             || aCommand.rfind(".inspire:WriteWindowStatus", 0) == 0
+             // Phase 2A.3 candidate identity query (host verifies before
+             // enabling governed writes; shipped engine has no such command).
+             || aCommand.rfind(".inspire:GetEngineBuildId", 0) == 0)
     {
         // The Calc reads that live in ScModelObj::getCommandValues. They
         // cannot take the supportsCommand dispatch below: INetURLObject
