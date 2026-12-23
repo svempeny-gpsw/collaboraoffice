@@ -1469,6 +1469,23 @@ static bool lcl_governedWritesEnabled()
     return bEnabled;
 }
 
+// Phase 2B: the Solver's own probing (SolverComponent::SetValue →
+// ScDocument::SetValue) and its restore-on-failure run through the 2A.2
+// mutation guards, which refuse every write inside an active exclusive
+// write window. A solve whose token was verified IS the window's
+// authorized writer, so its whole body runs at authorized depth. RAII so
+// every early-failure return still unwinds the depth counter; the caller
+// keeps the window and can still write nothing outside this solve.
+struct lcl_AuthorizedWriteScope {
+    ScDocument& mrDoc;
+    bool mbActive;
+    lcl_AuthorizedWriteScope(ScDocument& rDoc, bool bActive) : mrDoc(rDoc), mbActive(bActive)
+    { if (mbActive) mrDoc.BeginAuthorizedWrite(); }
+    ~lcl_AuthorizedWriteScope() { if (mbActive) mrDoc.EndAuthorizedWrite(); }
+    lcl_AuthorizedWriteScope(const lcl_AuthorizedWriteScope&) = delete;
+    lcl_AuthorizedWriteScope& operator=(const lcl_AuthorizedWriteScope&) = delete;
+};
+
 // Phase 2A.3 save-path guard, called from desktop/source/lib/init.cxx
 // doc_saveAs (COKit saveAs uses storeToURL/storeAsURL — save-a-copy —
 // which never reaches ScDocShell::Save/SaveAs). Returns true when the
@@ -2095,6 +2112,26 @@ bool ScModelObj::solveFromCommand(std::string_view rCommand)
     ScTabViewShell* pViewShell = pDocShell->GetBestViewShell(false);
     const SCTAB nActiveTab = pViewShell ? pViewShell->GetViewData().GetTabNumber() : SCTAB(0);
 
+    // Phase 2B: a solve mutates the variable cells, so under the governed
+    // boundary it IS a governed write. When governed writes are enabled, or
+    // whenever an exclusive write window is active, the request must carry
+    // that window's exact token, verified before anything is touched -
+    // fail closed exactly like SetRange/RollbackCell (Phase 2A.3). A
+    // missing, invalid, expired or foreign token rejects the whole request.
+    // Normal production configurations do not enable governed mode and
+    // never have an active window, so the manual Solver sheet behaves
+    // exactly as before.
+    const bool bGovernedWindow = rDoc.IsWriteWindowActive();
+    if (lcl_governedWritesEnabled() || bGovernedWindow)
+    {
+        OUString aSolverToken;
+        if (auto it = aArgs.find(u"token"_ustr); it != aArgs.end())
+            aSolverToken = it->second;
+        if (!rDoc.ValidateWriteWindowToken(aSolverToken))
+            return aFail(u"windowRequired"_ustr,
+                         u"The solver requires the active governed write window's token."_ustr);
+    }
+
     // ---- Objective -------------------------------------------------------
     const OUString aObjective = OStringToOUString(
         oJson->getString("objective").value_or(OString()), RTL_TEXTENCODING_UTF8);
@@ -2374,6 +2411,12 @@ bool ScModelObj::solveFromCommand(std::string_view rCommand)
         pDocShell->PostPaintGridAll();
     };
 
+    // Phase 2B: the solver's own probe writes and restore-on-failure need
+    // authorized depth inside this window (see lcl_AuthorizedWriteScope
+    // above). The scope covers the whole solve — probing, restore and the
+    // final application — so every return path unwinds it.
+    lcl_AuthorizedWriteScope aSolverScope(rDoc, bGovernedWindow);
+
     try
     {
         rtl::Reference<ScModelObj> xDocument(this);
@@ -2455,8 +2498,17 @@ bool ScModelObj::solveFromCommand(std::string_view rCommand)
             nViewShellId = pViewShell->GetViewShellId();
         if (pUndoMgr)
             pUndoMgr->EnterListAction(u"Solver"_ustr, u"Solver"_ustr, 0, nViewShellId);
+        // Phase 2B: the final application goes through ScDocFunc, whose
+        // 2A.2 research guards refuse mutations inside an active exclusive
+        // write window. This solve IS the authorized writer (its token was
+        // verified above), so bracket the application with the authorized
+        // depth the guards read.
+        if (bGovernedWindow)
+            rDoc.BeginAuthorizedWrite();
         for (size_t i = 0; i < aVariableAddrs.size(); ++i)
             rFunc.SetValueCell(aVariableAddrs[i], aSolution[i], /*bInteraction*/ false);
+        if (bGovernedWindow)
+            rDoc.EndAuthorizedWrite();
         if (pUndoMgr)
             pUndoMgr->LeaveListAction();
     }

@@ -13,6 +13,8 @@
 
 #include "CoinMPModel.hxx"
 
+#include <cmath>
+
 #include <memory>
 #include <stdexcept>
 
@@ -195,9 +197,23 @@ coinmpSolveLinearModel(const cpo::uno::Sequence<table::CellAddress>& rVariables,
     aResult.bSuccess = (nResult == SOLV_CALL_SUCCESS && nSolutionStatus == 0);
     if (aResult.bSuccess)
     {
-        aResult.aSolution.resize(nVariables);
-        CoinGetSolutionValues(hProblem, aResult.aSolution.data(), nullptr, nullptr, nullptr);
-        aResult.fObjective = CoinGetObjectValue(hProblem);
+        // Phase 2B: for integer models CoinMP can report the solved status
+        // even when the branch-and-bound search proved infeasibility. The
+        // primal vector is then meaningless and the objective carries the
+        // ±DBL_MAX infeasibility marker. Never hand such a vector to the
+        // caller as a "solution" — report infeasible instead.
+        const double fObjective = CoinGetObjectValue(hProblem);
+        if (!std::isfinite(fObjective) || std::fabs(fObjective) >= 1e30)
+        {
+            aResult.bSuccess = false;
+            aResult.nStatus = 1; // infeasible
+        }
+        else
+        {
+            aResult.aSolution.resize(nVariables);
+            CoinGetSolutionValues(hProblem, aResult.aSolution.data(), nullptr, nullptr, nullptr);
+            aResult.fObjective = fObjective;
+        }
     }
     else
     {
