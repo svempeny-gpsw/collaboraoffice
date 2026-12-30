@@ -133,6 +133,10 @@ private:
     struct SolverOutcome
     {
         bool                    mbSuccess = false;
+        // True only when the solution was committed to the variable
+        // cells. Compute-only requests (`apply:false`) report the
+        // optimum without applying it.
+        bool                    mbApplied = false;
         OUString                maRequestId;
         OUString                maStatus;
         OUString                maMessage;

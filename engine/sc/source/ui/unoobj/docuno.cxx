@@ -2108,6 +2108,13 @@ bool ScModelObj::solveFromCommand(std::string_view rCommand)
     maSolverOutcome.maRequestId = OStringToOUString(
         oJson->getString("requestId").value_or(OString()), RTL_TEXTENCODING_UTF8);
 
+    // Write-back switch: absent means apply (the manual Solver sheet's
+    // behaviour). The AI gateway's compute-only mode sends false: the
+    // optimum is reported through the outcome, the trial values the
+    // engines wrote during the solve are rolled back below, and no
+    // solution value is ever committed to a cell.
+    const bool bApplySolution = oJson->getBool("apply").value_or(true);
+
     ScDocument& rDoc = pDocShell->GetDocument();
     ScTabViewShell* pViewShell = pDocShell->GetBestViewShell(false);
     const SCTAB nActiveTab = pViewShell ? pViewShell->GetViewData().GetTabNumber() : SCTAB(0);
@@ -2485,11 +2492,13 @@ bool ScModelObj::solveFromCommand(std::string_view rCommand)
     // The engines write their trial values straight into the document.  Put the
     // originals back first so the success path's undo action records the state
     // the user actually started from, and so a failed solve leaves no trace.
+    // In compute-only mode that restore is the end of the story: nothing
+    // is committed below.
     pDocShell->LockPaint();
     for (size_t i = 0; i < aVariableAddrs.size(); ++i)
         rDoc.SetValue(aVariableAddrs[i], aOldValues[i]);
 
-    if (bSuccess)
+    if (bSuccess && bApplySolution)
     {
         ScDocFunc& rFunc = pDocShell->GetDocFunc();
         SfxUndoManager* pUndoMgr = pDocShell->GetUndoManager();
@@ -2518,9 +2527,12 @@ bool ScModelObj::solveFromCommand(std::string_view rCommand)
     pDocShell->PostPaintGridAll();
 
     maSolverOutcome.mbSuccess = bSuccess;
+    maSolverOutcome.mbApplied = bSuccess && bApplySolution;
     maSolverOutcome.maStatus = bSuccess ? u"ok"_ustr : u"noSolution"_ustr;
     maSolverOutcome.maMessage = bSuccess
-                                    ? u"Solution found."_ustr
+                                    ? (bApplySolution
+                                           ? u"Solution found."_ustr
+                                           : u"Solution computed; document unchanged."_ustr)
                                     : (aStatusText.isEmpty()
                                            ? u"The solver did not find a solution."_ustr
                                            : aStatusText);
@@ -2545,6 +2557,7 @@ void ScModelObj::writeSolverOutcome(tools::JsonWriter& rJsonWriter) const
     rJsonWriter.put("commandName", ".inspire:Solve");
     rJsonWriter.put("requestId", maSolverOutcome.maRequestId);
     rJsonWriter.put("success", maSolverOutcome.mbSuccess);
+    rJsonWriter.put("applied", maSolverOutcome.mbApplied);
     rJsonWriter.put("status", maSolverOutcome.maStatus);
     rJsonWriter.put("message", maSolverOutcome.maMessage);
     rJsonWriter.put("objective", maSolverOutcome.maObjective);
