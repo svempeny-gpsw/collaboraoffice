@@ -1823,6 +1823,12 @@ void DrawViewShell::FuTransformDocumentStructure(SfxRequest& rReq)
             GetDoc()->CloseBookmarkDoc();
     }
 
+    // MS-101 fork: structural transforms must refresh the navigator.
+    // A single invalidation here covers every arm (incl. the template
+    // arm, whose master exchange blocks PageOrderChange hints); the
+    // navigator rebuild is gated by an equality check, so this is cheap.
+    GetViewFrame()->GetBindings().Invalidate(SID_NAVIGATOR_STATE, true);
+
     // Build a JSON result so the caller knows what happened.
     tools::JsonWriter aJson;
     aJson.put("success", true);

@@ -944,6 +944,10 @@ void SlideSorterViewShell::PostMoveSlidesActions(const std::shared_ptr<SlideSort
     rBindings.Invalidate(SID_MOVE_PAGE_DOWN);
     rBindings.Invalidate(SID_MOVE_PAGE_LAST);
 
+    // MS-101 fork: defence-in-depth -- moving pages is a structural
+    // change; refresh the navigator (normally also reached via the
+    // PageOrderChange funnel in DrawViewShell::ResetActualPage).
+    rBindings.Invalidate(SID_NAVIGATOR_STATE, true);
 }
 
 } // end of namespace ::sd::slidesorter

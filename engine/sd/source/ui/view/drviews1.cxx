@@ -732,6 +732,13 @@ void DrawViewShell::ResetActualPage()
     GetViewFrame()->GetDispatcher()->ExecuteList(SID_SWITCHPAGE,
                 SfxCallMode::ASYNCHRON | SfxCallMode::RECORD,
                 { &aI });
+
+    // MS-101 fork: SwitchPage() returns early when the current page is
+    // unchanged, skipping its SID_NAVIGATOR_STATE invalidation. This
+    // function is the funnel for PageOrderChange broadcasts, so
+    // invalidate here to make the navigator rebuild after structural
+    // page changes (insert/delete/duplicate/reorder) in any view.
+    GetViewFrame()->GetBindings().Invalidate(SID_NAVIGATOR_STATE, true);
 }
 
 /**

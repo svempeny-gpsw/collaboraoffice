@@ -359,6 +359,12 @@ sal_Int32 Clipboard::PasteTransferable (sal_Int32 nInsertPosition, bool bMergeMa
         }
     }
     mrController.HandleModelChange();
+    // MS-101 fork: defence-in-depth -- pasting pages is a structural
+    // change; refresh the navigator (normally also reached via the
+    // PageOrderChange funnel in DrawViewShell::ResetActualPage).
+    if (mrSlideSorter.GetViewShell().GetViewFrame())
+        mrSlideSorter.GetViewShell().GetViewFrame()->GetBindings().Invalidate(
+                    SID_NAVIGATOR_STATE, true);
     return nInsertPageCount;
 }
 

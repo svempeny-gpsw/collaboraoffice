@@ -1152,6 +1152,12 @@ void SlotManager::NotifySectionChange()
 {
     mrSlideSorter.GetModel().GetDocument()->GetDocSh()->SetModified();
     mrSlideSorter.GetView().HandleModelChange();
+    // MS-101 fork: section changes alter the navigator tree; refresh it
+    // like RenameSlide() does (this path otherwise only repaints the
+    // sorter view).
+    if (mrSlideSorter.GetViewShell().GetViewFrame())
+        mrSlideSorter.GetViewShell().GetViewFrame()->GetBindings().Invalidate(
+                    SID_NAVIGATOR_STATE, true);
     mrSlideSorter.GetView().RequestRepaint();
 }
 
@@ -1360,6 +1366,13 @@ void SlotManager::InsertSlide (SfxRequest& rRequest)
     mrSlideSorter.GetController().GetPageSelector().DeselectAllPages();
     mrSlideSorter.GetController().GetPageSelector().SelectPage(pNewPage);
     collectUIInformation({{"POS", OUString::number(nInsertionIndex + 2)}}, u"Insert_New_Page_or_Slide"_ustr);
+
+    // MS-101 fork: defence-in-depth -- structural change, refresh the
+    // navigator (normally also reached via the PageOrderChange funnel
+    // in DrawViewShell::ResetActualPage).
+    if (mrSlideSorter.GetViewShell().GetViewFrame())
+        mrSlideSorter.GetViewShell().GetViewFrame()->GetBindings().Invalidate(
+                    SID_NAVIGATOR_STATE, true);
 }
 
 void SlotManager::DuplicateSelectedSlides (SfxRequest& rRequest)
@@ -1408,6 +1421,13 @@ void SlotManager::DuplicateSelectedSlides (SfxRequest& rRequest)
     }
 
     collectUIInformation({{"POS", OUString::number(nInsertPosition + 2)}}, u"Duplicate"_ustr);
+
+    // MS-101 fork: defence-in-depth -- structural change, refresh the
+    // navigator (normally also reached via the PageOrderChange funnel
+    // in DrawViewShell::ResetActualPage).
+    if (mrSlideSorter.GetViewShell().GetViewFrame())
+        mrSlideSorter.GetViewShell().GetViewFrame()->GetBindings().Invalidate(
+                    SID_NAVIGATOR_STATE, true);
 }
 
 void SlotManager::ChangeSlideExclusionState (
