@@ -1455,14 +1455,16 @@ bool ScModelObj::supportsCommand(std::u16string_view rCommand)
            || rCommand == u"GetRange" || rCommand == u"GetSolverResult";
 }
 
-// Phase 2A.3: governed writes are an explicit host opt-in. The exclusive
-// write window, the token enforcement and the save guard only engage when
-// the host set INSPIRE_GOVERNED_WRITES in the engine's environment (test
-// configuration / hosted validation). Normal production configurations
-// never set it, so their existing tokenless routes (e.g. the AI table
-// write) behave exactly as in the shipped engine — while no governed
-// window can ever be acquired there either, so nothing governed is
-// silently half-enabled.
+// Phase 2A.3: governed writes are an explicit host opt-in. Setting
+// INSPIRE_GOVERNED_WRITES in the engine's environment (test configuration /
+// hosted validation) makes token enforcement fail closed even without an
+// active window. The exclusive write window itself is acquired only by an
+// explicit .inspire:BeginExclusiveWriteWindow request from the host's
+// governed gateway (which first verifies this engine's candidate
+// identity), so production hosts opt in per operation; once a window is
+// active, token enforcement engages from the window state alone — with no
+// window, tokenless routes (e.g. the AI table write) behave exactly as in
+// the shipped engine.
 static bool lcl_governedWritesEnabled()
 {
     static const bool bEnabled = getenv("INSPIRE_GOVERNED_WRITES") != nullptr;
@@ -1797,9 +1799,11 @@ void ScModelObj::getCommandValues(tools::JsonWriter& rJsonWriter, std::string_vi
             if (nTimeoutMs > 120000)
                 nTimeoutMs = 120000;
             OUString aToken;
-            // Phase 2A.3: windows can only be acquired in governed mode.
-            const bool bOk = lcl_governedWritesEnabled()
-                             && rDoc.AcquireWriteWindow(aToken, nTimeoutMs);
+            // Phase 2A.3: acquiring a window is the host's explicit opt-in
+            // (only the governed gateway sends this command, after verifying
+            // the candidate engine identity). Enforcement then keys off the
+            // active window, so production hosts need no environment opt-in.
+            const bool bOk = rDoc.AcquireWriteWindow(aToken, nTimeoutMs);
             rJsonWriter.put("active", bOk);
             if (bOk)
                 rJsonWriter.put("token", aToken);
@@ -2126,8 +2130,8 @@ bool ScModelObj::solveFromCommand(std::string_view rCommand)
     // fail closed exactly like SetRange/RollbackCell (Phase 2A.3). A
     // missing, invalid, expired or foreign token rejects the whole request.
     // Normal production configurations do not enable governed mode and
-    // never have an active window, so the manual Solver sheet behaves
-    // exactly as before.
+    // have no active window outside a governed operation, so the manual
+    // Solver sheet behaves exactly as before.
     const bool bGovernedWindow = rDoc.IsWriteWindowActive();
     if (lcl_governedWritesEnabled() || bGovernedWindow)
     {
@@ -2622,8 +2626,8 @@ bool ScModelObj::postInspireCommand(std::string_view rCommand)
             return false;
         // Phase 2A.3: rollback is governed-only. When governed writes are
         // enabled the token is always required (fail closed); when they are
-        // disabled no window can ever have been acquired, so the token
-        // validation fails and the rollback is refused.
+        // disabled and no window is active, the token validation fails and
+        // the rollback is refused.
         if (!lcl_governedWritesEnabled() && !rDoc.IsWriteWindowActive())
             return false;
         if (!rDoc.ValidateWriteWindowToken(aToken))
@@ -2814,9 +2818,9 @@ bool ScModelObj::postInspireCommand(std::string_view rCommand)
     // foreign token, or no window at all, is rejection before any cell is
     // touched (fail closed). Normal production configurations do not enable
     // governed mode (INSPIRE_GOVERNED_WRITES), so their pre-existing
-    // tokenless routes behave exactly as before; in those configurations no
-    // exclusive window can ever be acquired, so no governed guarantee is
-    // silently absent — the capability is simply off.
+    // tokenless routes behave exactly as before; in those configurations
+    // the capability is simply off until the host explicitly acquires a
+    // window for a governed operation.
     const bool bWindowActive = rDoc.IsWriteWindowActive();
     if (lcl_governedWritesEnabled() || bWindowActive)
     {
