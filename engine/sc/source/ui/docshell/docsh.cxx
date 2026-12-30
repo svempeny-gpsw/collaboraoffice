@@ -1966,6 +1966,12 @@ ScDocShell::PrepareSaveGuard::~PrepareSaveGuard()
 
 bool ScDocShell::Save()
 {
+    // Phase 2A.3: never persist while a governed exclusive write window is
+    // active — the in-flight state is unverified. The host autosave ladder
+    // defers; an explicit save in this state is rejected, not silently
+    // written. (This override backs COKit saveAs and the timed autosave.)
+    if (m_pDocument->IsWriteWindowActive())
+        return false;
     ScRefreshTimerProtector aProt( m_pDocument->GetRefreshTimerControlAddress() );
 
     PrepareSaveGuard aPrepareGuard( *this);
@@ -2009,6 +2015,9 @@ void ScDocShell::TerminateEditing()
 
 bool ScDocShell::SaveAs( SfxMedium& rMedium )
 {
+    // Phase 2A.3: SaveAs is equally refused during an exclusive write window.
+    if (m_pDocument->IsWriteWindowActive())
+        return false;
     OUString aCurPath; // empty for new document that hasn't been saved.
     const SfxMedium* pCurMedium = GetMedium();
     if (pCurMedium)

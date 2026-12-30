@@ -12,11 +12,18 @@
 
 class SfxViewShell;
 class ScSimpleUndo;
+class ScDocShell;
 
 class SC_DLLPUBLIC ScUndoManager : public SdrUndoManager
 {
 public:
     ~ScUndoManager();
+
+    // Phase 2A.2 research (isolated fork only): undo/redo are blocked while
+    // a document-scoped exclusive write window is active.
+    void SetGuardDocShell(ScDocShell* pDocShell) { mpGuardDocShell = pDocShell; }
+    virtual bool Undo() override;
+    virtual bool Redo() override;
 
     /**
      * Checks if the topmost undo action owned by pView is independent from the topmost action undo
@@ -24,12 +31,15 @@ public:
      */
     bool IsViewUndoActionIndependent(const SfxViewShell* pView, sal_uInt16& rOffset) const;
 
-    /// Make these public
-    using SdrUndoManager::UndoWithContext;
-    using SdrUndoManager::RedoWithContext;
+    // Phase 2A.2 research: guarding forms hiding SfxUndoManager's protected
+    // non-virtual context entry points (ScTabViewShell::ExecuteUndo calls
+    // these on an ScUndoManager*; .uno:Undo dispatch bypasses Undo()).
+    bool UndoWithContext(SfxUndoContext& rContext);
+    bool RedoWithContext(SfxUndoContext& rContext);
     using SdrUndoManager::UndoMark;
 
 private:
+    ScDocShell* mpGuardDocShell = nullptr; // Phase 2A.2 research fork guard
     static std::optional<ScRange> getAffectedRangeFromUndo(const SfxUndoAction*);
     static const ScSimpleUndo* getScSimpleUndo(const SfxUndoAction*);
 };

@@ -621,6 +621,8 @@ void ScDocFunc::DetectiveCollectAllSuccs(const ScRangeList& rSrcRanges, std::vec
 
 bool ScDocFunc::DeleteContents(const ScMarkData& rMark, InsertDeleteFlags nFlags, bool bRecord, bool bApi)
 {
+    if (rDocShell.GetDocument().IsMutationBlocked()) // Phase 2A.2 research fork guard
+        return false;
     sc::DeleteContentOperation aOperation(*this, rDocShell, rMark, nFlags, bRecord, bApi);
     return aOperation.run();
 }
@@ -660,6 +662,8 @@ void ScDocShell::ExtendForOverflowingText(const ScAddress& rPos, SCCOL& rEndCol)
 bool ScDocFunc::DeleteCell(
     const ScAddress& rPos, const ScMarkData& rMark, InsertDeleteFlags nFlags, bool bRecord, bool bApi )
 {
+    if (rDocShell.GetDocument().IsMutationBlocked()) // Phase 2A.2 research fork guard
+        return false;
     sc::DeleteCellOperation aOperation(*this, rDocShell, rPos, rMark, nFlags, bRecord, bApi);
     return aOperation.run();
 }
@@ -682,24 +686,32 @@ bool ScDocFunc::SetNormalString(bool& o_rbNumFmtSet, const ScAddress& rPos, cons
 
 bool ScDocFunc::SetValueCell( const ScAddress& rPos, double fVal, bool bInteraction )
 {
+    if (rDocShell.GetDocument().IsMutationBlocked()) // Phase 2A.2 research fork guard
+        return false;
     sc::SetValueOperation aOperation(*this, rDocShell, rPos, fVal, !bInteraction);
     return aOperation.run();
 }
 
 void ScDocFunc::SetValueCells( const ScAddress& rPos, const std::vector<double>& aVals, bool bInteraction )
 {
+    if (rDocShell.GetDocument().IsMutationBlocked()) // Phase 2A.2 research fork guard
+        return;
     sc::SetValuesOperation aOperation(*this, rDocShell, rPos, aVals, !bInteraction);
     aOperation.run();
 }
 
 bool ScDocFunc::SetStringCell( const ScAddress& rPos, const OUString& rStr, bool bInteraction )
 {
+    if (rDocShell.GetDocument().IsMutationBlocked()) // Phase 2A.2 research fork guard
+        return false;
     sc::SetStringOperation aOperation(*this, rDocShell, rPos, rStr, !bInteraction);
     return aOperation.run();
 }
 
 bool ScDocFunc::SetEditCell( const ScAddress& rPos, const EditTextObject& rStr, bool bInteraction )
 {
+    if (rDocShell.GetDocument().IsMutationBlocked()) // Phase 2A.2 research fork guard
+        return false;
     sc::SetEditTextOperation aOperation(*this, rDocShell, rPos, rStr, !bInteraction);
     return aOperation.run();
 }
@@ -721,12 +733,16 @@ bool ScDocFunc::SetStringOrEditCell( const ScAddress& rPos, const OUString& rStr
 
 bool ScDocFunc::SetFormulaCell( const ScAddress& rPos, ScFormulaCell* pCell, bool bInteraction )
 {
+    if (rDocShell.GetDocument().IsMutationBlocked()) // Phase 2A.2 research fork guard
+        return false;
     sc::SetFormulaOperation aOperation(*this, rDocShell, rPos, pCell, !bInteraction);
     return aOperation.run();
 }
 
 bool ScDocFunc::SetFormulaCells( const ScAddress& rPos, std::vector<ScFormulaCell*>& rCells, bool bInteraction )
 {
+    if (rDocShell.GetDocument().IsMutationBlocked()) // Phase 2A.2 research fork guard
+        return false;
     sc::SetFormulasOperation aOperation(*this, rDocShell, rPos, rCells, !bInteraction);
     return aOperation.run();
 }
@@ -814,6 +830,9 @@ bool ScDocFunc::ApplyStyle( const ScMarkData& rMark, const OUString& rStyleName,
 bool ScDocFunc::InsertCells( const ScRange& rRange, const ScMarkData* pTabMark, InsCellCmd eCmd,
                              bool bRecord, bool bApi, bool bPartOfPaste, size_t nInsertCount )
 {
+    // Phase 2A.3: structural guard — no row/column insertion during an exclusive write window.
+    if (rDocShell.GetDocument().IsMutationBlocked())
+        return false;
     sc::InsertCellsOperation aOperation(rDocShell, rRange, pTabMark, eCmd, bRecord, bApi, bPartOfPaste, nInsertCount);
     return aOperation.run();
 }
@@ -821,6 +840,9 @@ bool ScDocFunc::InsertCells( const ScRange& rRange, const ScMarkData* pTabMark, 
 bool ScDocFunc::DeleteCells( const ScRange& rRange, const ScMarkData* pTabMark, DelCellCmd eCmd,
                              bool bApi )
 {
+    // Phase 2A.3: structural guard — no row/column deletion during an exclusive write window.
+    if (rDocShell.GetDocument().IsMutationBlocked())
+        return false;
     sc::DeleteCellsOperation aOperation(rDocShell, rRange, pTabMark, eCmd, bApi);
     return aOperation.run();
 }
@@ -928,6 +950,9 @@ void VBA_DeleteModule( ScDocShell& rDocSh, const OUString& sModuleName )
 
 bool ScDocFunc::InsertTable( SCTAB nTab, const OUString& rName, bool bRecord, bool bApi )
 {
+    // Phase 2A.3: no sheet insertion during an exclusive write window.
+    if (rDocShell.GetDocument().IsMutationBlocked())
+        return false;
     bool bSuccess = false;
     weld::WaitObject aWait( ScDocShell::GetActiveDialogParent() );
 
@@ -988,6 +1013,9 @@ std::pair<sc::SheetViewID, SCTAB> ScDocFunc::InsertSheetView( SCTAB nTab, bool b
 
 bool ScDocFunc::DeleteTable( SCTAB nTab, bool bRecord )
 {
+    // Phase 2A.3: no sheet deletion during an exclusive write window.
+    if (rDocShell.GetDocument().IsMutationBlocked())
+        return false;
     weld::WaitObject aWait( ScDocShell::GetActiveDialogParent() );
 
     ScDocShellModificator aModificator( rDocShell );
@@ -1193,6 +1221,9 @@ bool ScDocFunc::SetLayoutRTL( SCTAB nTab, bool bRTL )
 
 bool ScDocFunc::RenameTable( SCTAB nTab, const OUString& rName, bool bRecord, bool bApi )
 {
+    // Phase 2A.3: no sheet rename during an exclusive write window.
+    if (rDocShell.GetDocument().IsMutationBlocked())
+        return false;
     ScDocument& rDoc = rDocShell.GetDocument();
     if (bRecord && !rDoc.IsUndoEnabled())
         bRecord = false;

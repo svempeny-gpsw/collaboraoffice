@@ -133,6 +133,10 @@ private:
     struct SolverOutcome
     {
         bool                    mbSuccess = false;
+        // True only when the solution was committed to the variable
+        // cells. Compute-only requests (`apply:false`) report the
+        // optimum without applying it.
+        bool                    mbApplied = false;
         OUString                maRequestId;
         OUString                maStatus;
         OUString                maMessage;
@@ -164,6 +168,16 @@ public:
 
     SC_DLLPUBLIC ScDocument*     GetDocument() const;
     SC_DLLPUBLIC SfxObjectShell* GetEmbeddedObject() const;
+
+    // Phase 2A.3: refuse persistence while a governed exclusive write
+    // window is active — the in-flight state is unverified. COKit saveAs
+    // (save-a-copy) goes through storeToURL/storeAsURL and never reaches
+    // ScDocShell::Save/SaveAs, so the model overrides are the engine
+    // enforcement point.
+    virtual void SAL_CALL storeAsURL( const OUString& sURL,
+                                      const cpo::uno::Sequence< css::beans::PropertyValue >& seqArguments ) override;
+    virtual void SAL_CALL storeToURL( const OUString& sURL,
+                                      const cpo::uno::Sequence< css::beans::PropertyValue >& seqArguments ) override;
 
     SC_DLLPUBLIC void UpdateAllRowHeights();
 
